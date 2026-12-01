@@ -1,0 +1,11 @@
+.DS_Store
+.gradle/
+.kotlin/
+.idea/
+local.properties
+build/
+.build/
+*.iml
+
+# Local test fixtures and tooling caches
+work/

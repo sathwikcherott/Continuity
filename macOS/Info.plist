@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.continuity.mac</string>
+    <key>CFBundleExecutable</key><string>ContinuityMac</string>
+    <key>CFBundleName</key><string>Continuity</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.3.1</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Continuity connects to your paired Android phone on your local network.</string>
+    <key>NSBonjourServices</key><array><string>_privcont._tcp</string></array>
+</dict>
+</plist>
