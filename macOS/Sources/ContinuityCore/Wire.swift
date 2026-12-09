@@ -19,11 +19,13 @@ public enum Wire {
         public let app: String
         public let title: String?
         public let body: String?
+        public let icon: Data?
 
         var isValid: Bool {
             Wire.parseHex(id, bytes: 16) != nil && Wire.validDeviceName(app) &&
                 (title.map { (1...640).contains($0.utf8.count) } ?? true) &&
-                (body.map { (1...2_048).contains($0.utf8.count) } ?? true)
+                (body.map { (1...2_048).contains($0.utf8.count) } ?? true) &&
+                (icon.map { (1...8192).contains($0.count) } ?? true)
         }
     }
 
@@ -33,12 +35,53 @@ public enum Wire {
         public let phones: [String]
         public let emails: [String]
 
+        public init(id: String, name: String, phones: [String], emails: [String]) {
+            self.id = id
+            self.name = name
+            self.phones = phones
+            self.emails = emails
+        }
+
         var isValid: Bool {
             Wire.parseHex(id, bytes: 32) != nil && name.utf8.count <= 512 &&
                 phones.count + emails.count <= 32 &&
                 (phones + emails).allSatisfy { (1...256).contains($0.utf8.count) } &&
                 (phones + emails).reduce(0) { $0 + $1.utf8.count } <= 4_096
         }
+    }
+
+    public struct SMS: Decodable, Identifiable {
+        public let id: Int64
+        public let thread: Int64
+        public let address: String
+        public let body: String
+        public let date: Int64
+        public let outgoing: Bool
+
+        var valid: Bool {
+            id > 0 && thread > 0 && date >= 0 && (1...255).contains(address.utf8.count) &&
+                !address.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) &&
+                (1...4096).contains(body.utf8.count)
+        }
+    }
+
+    public static func smsDraft(address: String, body: String) -> String? {
+        guard address.utf8.count <= 40,
+              address.utf8.contains(where: { (48...57).contains($0) }),
+              address.utf8.allSatisfy({ (48...57).contains($0) || [32, 40, 41, 43, 45].contains($0) }),
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              body.utf8.count <= textLimit else { return nil }
+        return address + "\n" + body
+    }
+
+    static func splitSMSFrame(_ text: String?) -> (String, String)? {
+        guard let text, let separator = text.firstIndex(of: "\n") else { return nil }
+        return (String(text[..<separator]), String(text[text.index(after: separator)...]))
+    }
+
+    private static func validSMSDraft(_ text: String?) -> Bool {
+        guard let (address, body) = splitSMSFrame(text) else { return false }
+        return smsDraft(address: address, body: body) != nil
     }
 
     public struct PhoneState: Codable, Equatable {
@@ -62,6 +105,7 @@ public enum Wire {
         let fileCancel: Bool?
         let fileSize: Int64?
         let clipboard: Bool?
+        let clipboardUpload: Bool?
         let largeFiles: Bool?
         let macName: String?
         let galaxyM34: Bool?
@@ -72,13 +116,19 @@ public enum Wire {
         let phoneState: PhoneState?
         let contacts: Bool?
         let contact: Contact?
+        let sms: Bool?
+        let smsDirect: Bool?
+        let photos: Bool?
+        let filePreview: Bool?
+        let mirror: Bool?
 
         public init(_ type: String, token: String? = nil, text: String? = nil,
                     fileId: String? = nil, files: Bool? = nil, fileCancel: Bool? = nil, fileSize: Int64? = nil,
                     clipboard: Bool? = nil, largeFiles: Bool? = nil, macName: String? = nil,
                     galaxyM34: Bool? = nil, phoneName: String? = nil, notifications: Bool? = nil,
                     notification: MirroredNotification? = nil, deviceControls: Bool? = nil, phoneState: PhoneState? = nil,
-                    contacts: Bool? = nil, contact: Contact? = nil) {
+                    contacts: Bool? = nil, contact: Contact? = nil, sms: Bool? = nil, smsDirect: Bool? = nil, photos: Bool? = nil, filePreview: Bool? = nil, mirror: Bool? = nil,
+                    clipboardUpload: Bool? = nil) {
             self.v = Wire.version
             self.type = type
             self.token = token
@@ -88,6 +138,7 @@ public enum Wire {
             self.fileCancel = fileCancel
             self.fileSize = fileSize
             self.clipboard = clipboard
+            self.clipboardUpload = clipboardUpload
             self.largeFiles = largeFiles
             self.macName = macName
             self.galaxyM34 = galaxyM34
@@ -98,11 +149,21 @@ public enum Wire {
             self.phoneState = phoneState
             self.contacts = contacts
             self.contact = contact
+            self.sms = sms
+            self.smsDirect = smsDirect
+            self.photos = photos
+            self.filePreview = filePreview
+            self.mirror = mirror
         }
 
         public var isValid: Bool {
             guard v == Wire.version else { return false }
+            if clipboardUpload != nil, clipboard != true || !["pair", "resume", "ready"].contains(type) { return false }
             if deviceControls != nil, !["pair", "resume", "ready"].contains(type) { return false }
+            if sms != nil, !["pair", "resume", "ready"].contains(type) { return false }
+            if smsDirect != nil, sms != true { return false }
+            if mirror != nil && !["pair", "resume", "ready"].contains(type) { return false }
+            if photos != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if contacts != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if contact != nil, type != "contact" { return false }
             if phoneState != nil, type != "phone-state" { return false }
@@ -111,6 +172,7 @@ public enum Wire {
             if let macName, type != "ready" || !Wire.validDeviceName(macName) { return false }
             if let phoneName, (type != "pair" && type != "resume") || !Wire.validDeviceName(phoneName) { return false }
             if galaxyM34 != nil, type != "pair", type != "resume" { return false }
+            if filePreview != nil, type != "file-start" || filePreview != true { return false }
             if type.hasPrefix("file-") {
                 guard token == nil, files == nil, fileCancel == nil, clipboard == nil, largeFiles == nil, let fileId, Wire.parseHex(fileId, bytes: 16) != nil,
                       let text else { return false }
@@ -124,10 +186,48 @@ public enum Wire {
                 default: return false
                 }
             }
+            if ["clipboard-start", "clipboard-chunk", "clipboard-end"].contains(type) {
+                guard token == nil, files == nil, fileCancel == nil, clipboard == nil, largeFiles == nil,
+                      fileSize == nil, let fileId, Wire.parseHex(fileId, bytes: 16) != nil else { return false }
+                switch type {
+                case "clipboard-start", "clipboard-end": return text == nil
+                case "clipboard-chunk": return text.map { Wire.chunk($0) != nil } == true
+                default: return false
+                }
+            }
             guard fileId == nil, fileSize == nil, fileCancel != true || files == true, largeFiles != true || files == true,
                   (files == nil && fileCancel == nil && largeFiles == nil) || ["pair", "resume", "ready"].contains(type) else { return false }
             guard clipboard == nil || ["pair", "resume", "ready", "clipboard-state"].contains(type) else { return false }
             switch type {
+            case "mirror-status":
+                return token == nil && ["sharing", "stopped"].contains(text ?? "")
+            case "mirror-stop":
+                return token == nil && text == nil
+            case "mirror-input":
+                return token == nil && (1...1024).contains(text?.utf8.count ?? 0)
+            case "photos-cancel-video":
+                return token == nil && text.map { Wire.parseHex($0, bytes: 16) != nil } == true
+            case "photos-access":
+                return token == nil && ["allowed", "denied"].contains(text ?? "")
+            case "photos-request", "photos-result":
+                guard token == nil, let (id, payload) = Wire.splitSMSFrame(text),
+                      Wire.parseHex(id, bytes: 16) != nil else { return false }
+                return (1...(type == "photos-request" ? 512 : 24_000)).contains(payload.utf8.count)
+            case "sms-request", "sms-end", "sms-denied", "sms-error":
+                return token == nil && text == nil
+            case "sms-send-access":
+                return token == nil && ["allowed", "denied"].contains(text ?? "")
+            case "sms-send", "sms-result":
+                guard token == nil, let (id, payload) = Wire.splitSMSFrame(text),
+                      Wire.parseHex(id, bytes: 16) != nil else { return false }
+                if type == "sms-result" {
+                    return ["sent", "denied", "no-sim", "failed", "partial", "unknown", "busy"].contains(payload)
+                }
+                return Wire.validSMSDraft(payload)
+            case "sms-compose":
+                return token == nil && Wire.validSMSDraft(text)
+            case "sms-item":
+                return token == nil && text.map { (1...8192).contains($0.utf8.count) } == true
             case "contact":
                 return contact?.isValid == true && token == nil && text == nil
             case "contacts-access":
@@ -146,6 +246,8 @@ public enum Wire {
                 return notification?.isValid == true && token == nil && text == nil
             case "clipboard-state":
                 return clipboard != nil && token == nil && text == nil && files == nil && fileCancel == nil
+            case "clipboard-result":
+                return token == nil && ["copied", "disabled", "failed"].contains(text ?? "")
             case "pair":
                 return token.map { Wire.parseHex($0, bytes: 32) != nil } == true && text == nil
             case "resume", "ready", "ping", "pong":
@@ -201,6 +303,14 @@ public enum Wire {
         precondition((1...binaryChunkLimit).contains(bytes.count))
         var header = (UInt32(bytes.count) | 0x8000_0000).bigEndian
         return withUnsafeBytes(of: &header) { Data($0) } + bytes
+    }
+
+    static func mirrorPayloadSize(_ prefix: Data) -> Int? {
+        guard prefix.count == 4 else { return nil }
+        let header = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard header & 0xc000_0000 == 0xc000_0000 else { return nil }
+        let size = Int(header & 0x3fff_ffff)
+        return (1...256 * 1024).contains(size) ? size : nil
     }
 
     static func binaryPayloadSize(_ prefix: Data) -> Int? {

@@ -1,16 +1,18 @@
 package local.continuity
 
 import android.Manifest
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.ContentResolver
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.format.DateUtils
 import android.text.format.Formatter
-import android.app.Activity
-import android.view.View
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,7 +24,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -31,7 +32,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,26 +55,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,57 +81,70 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-
-private val ContinuityBlue = Color(0xFF2D7FF9)
-private val ContinuityViolet = Color(0xFF2D7FF9)
-private val ContinuityInk = Color(0xFF202329)
-private val ContinuityMuted = Color(0xFF637080)
-private val ContinuityCanvas = Color(0xFFF4F6F8)
-private val DarkCanvas = Color(0xFF101317)
-private val DarkCard = Color(0xFF1D242D)
-private val ContinuitySuccess = Color(0xFF60D79A)
-private val ContinuityDanger = Color(0xFFF05D64)
-private val HeaderGradient = Brush.horizontalGradient(listOf(Color(0xFF161B23), Color(0xFF1C2C41)))
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: PhoneModel
+    private val clipboardManager by lazy { getSystemService(android.content.ClipboardManager::class.java) }
+    private val clipboardListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        model.sendNewClipboardIfFocused()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         model = (application as ContinuityApplication).phone
         if (savedInstanceState == null) handleShare(intent)
         setContent {
-            ContinuitySystemBars(model.darkTheme)
-            MaterialTheme(colorScheme = continuityColors(model.darkTheme)) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { ContinuityScreen(model) }
+            GoogleSystemBars(model.darkTheme)
+            MaterialTheme(colorScheme = googleColorScheme(model.darkTheme)) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    ContinuityScreen(model)
+                }
             }
         }
     }
 
-    override fun onStart() { super.onStart(); model.ensureClipboardService() }
-    override fun onResume() { super.onResume(); model.refreshNotificationAccess() }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handleShare(intent) }
+    override fun onStart() {
+        super.onStart()
+        clipboardManager.addPrimaryClipChangedListener(clipboardListener)
+        model.ensureClipboardService()
+    }
+
+    override fun onStop() {
+        model.clipboardFocusChanged(false)
+        clipboardManager.removePrimaryClipChangedListener(clipboardListener)
+        super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::model.isInitialized) model.clipboardFocusChanged(hasFocus)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        model.refreshNotificationAccess()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShare(intent)
+    }
 
     private fun handleShare(intent: Intent) {
         if (intent.action != Intent.ACTION_SEND) return
@@ -145,36 +157,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun continuityColors(dark: Boolean) = if (dark) darkColorScheme(
-    primary = Color(0xFF9EC5FF), onPrimary = Color(0xFF102A52), secondary = Color(0xFFB9D7FF),
-    background = DarkCanvas, onBackground = Color(0xFFF7F8FA), surface = DarkCard,
-    onSurface = Color(0xFFF7F8FA), surfaceVariant = Color(0xFF2A333E), onSurfaceVariant = Color(0xFFC0CAD8),
-    error = Color(0xFFFFB4AB)
-) else lightColorScheme(
-    primary = ContinuityViolet, onPrimary = Color.White, secondary = Color(0xFF175BBE),
-    background = ContinuityCanvas, onBackground = ContinuityInk, surface = Color.White,
-    onSurface = ContinuityInk, surfaceVariant = Color(0xFFEFF2F6), onSurfaceVariant = ContinuityMuted,
-    error = ContinuityDanger
-)
-
-@Composable
-private fun ContinuitySystemBars(dark: Boolean) {
-    val view = LocalView.current
-    SideEffect {
-        val window = (view.context as Activity).window
-        val color = if (dark) android.graphics.Color.rgb(16, 19, 23) else android.graphics.Color.rgb(244, 246, 248)
-        window.statusBarColor = color
-        window.navigationBarColor = color
-        window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-    }
-}
-
 @Composable
 private fun ContinuityScreen(model: PhoneModel) {
     var confirmForget by rememberSaveable { mutableStateOf(false) }
     var showAppearanceOptions by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableStateOf(HomePage.Home) }
     val view = LocalView.current
+    val context = LocalContext.current
+    var dashboardToast by remember { mutableStateOf<Toast?>(null) }
+    fun showDashboardMessage(message: String) {
+        dashboardToast?.cancel()
+        dashboardToast = Toast.makeText(context, message, Toast.LENGTH_SHORT).also { it.show() }
+    }
     val transferring = model.sendingFile || model.receiveProgress != null
     DisposableEffect(view, transferring) {
         view.keepScreenOn = transferring
@@ -184,7 +178,7 @@ private fun ContinuityScreen(model: PhoneModel) {
     val openFilePicker = { chooseFile.launch(arrayOf("*/*")) }
 
     if (!model.paired) {
-        PairingHome(model)
+        PairingHome(model, openAppearance = { showAppearanceOptions = true })
     } else {
         val homeScroll = rememberScrollState()
         BackHandler(enabled = page != HomePage.Home) { page = HomePage.Home }
@@ -193,8 +187,8 @@ private fun ContinuityScreen(model: PhoneModel) {
             modifier = Modifier.fillMaxSize().clipToBounds(),
             transitionSpec = {
                 val direction = if (targetState == HomePage.Home) -1 else 1
-                slideInHorizontally(tween(300)) { width -> direction * width } togetherWith
-                    slideOutHorizontally(tween(300)) { width -> -direction * width }
+                slideInHorizontally(tween(280)) { width -> direction * width } togetherWith
+                    slideOutHorizontally(tween(280)) { width -> -direction * width }
             },
             label = "Home navigation"
         ) { destination ->
@@ -213,6 +207,25 @@ private fun ContinuityScreen(model: PhoneModel) {
                     chooseFile = openFilePicker,
                     openAppearanceOptions = { showAppearanceOptions = true },
                     openDeviceDetails = { page = HomePage.Device },
+                    toggleClipboard = {
+                        val enable = !model.clipboardRequested
+                        model.setClipboardEnabled(enable)
+                        val message = when {
+                            enable && !model.clipboardRequested -> model.clipboardError ?: "Clipboard sharing couldn’t turn on"
+                            enable -> "Clipboard sharing on"
+                            else -> "Clipboard sharing off"
+                        }
+                        showDashboardMessage(message)
+                    },
+                    toggleNotifications = {
+                        val enable = !model.notificationsRequested
+                        model.setNotificationsEnabled(enable)
+                        showDashboardMessage(when {
+                            !enable -> "Notification mirroring off"
+                            !model.notificationAccess -> "Allow notification access under Device"
+                            else -> "Notification mirroring on"
+                        })
+                    },
                     openMessages = { page = HomePage.Messages },
                     openTransfers = { page = HomePage.Transfers }
                 )
@@ -223,14 +236,51 @@ private fun ContinuityScreen(model: PhoneModel) {
     if (showAppearanceOptions) AppearanceOptionsDialog(
         darkTheme = model.darkTheme,
         onDarkThemeChange = model::setDarkThemeEnabled,
+        onAddClipboardTile = {
+            showAppearanceOptions = false
+            context.getSystemService(StatusBarManager::class.java).requestAddTileService(
+                ComponentName(context, ClipboardTileService::class.java),
+                context.getString(R.string.clipboard_tile_label),
+                Icon.createWithResource(context, R.drawable.ic_clipboard_tile),
+                context.mainExecutor
+            ) { result ->
+                if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                    showDashboardMessage("Clipboard is already in Quick Settings")
+                }
+            }
+        },
         onDismiss = { showAppearanceOptions = false }
     )
     if (confirmForget) AlertDialog(
-        onDismissRequest = { confirmForget = false }, title = { Text("Forget this Mac?") },
+        onDismissRequest = { confirmForget = false },
+        shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text("Forget this Mac?", fontWeight = FontWeight.SemiBold) },
         text = { Text("You’ll need to pair again before sharing files or clipboard text.") },
-        confirmButton = { TextButton(onClick = { confirmForget = false; model.forget() }) { Text("Forget Mac", color = ContinuityDanger) } },
+        confirmButton = {
+            TextButton(onClick = { confirmForget = false; model.forget() }) {
+                Text("Forget Mac", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+            }
+        },
         dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } }
     )
+    model.pendingSmsDraft?.let { draft ->
+        AlertDialog(
+            onDismissRequest = model::dismissSmsDraft,
+            shape = RoundedCornerShape(28.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Review SMS from your Mac", fontWeight = FontWeight.SemiBold) },
+            text = { Text("To: ${draft.address}\n\n${draft.body}") },
+            confirmButton = {
+                TextButton(onClick = {
+                    model.dismissSmsDraft()
+                    runCatching { context.startActivity(draft.intent()) }
+                        .onFailure { showDashboardMessage("Couldn’t open your SMS app") }
+                }) { Text("Open Messages", fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = model::dismissSmsDraft) { Text("Cancel") } }
+        )
+    }
     if (model.sharedFile != null) ShareFileDialog(model)
 }
 
@@ -243,34 +293,99 @@ private fun ConnectedHome(
     chooseFile: () -> Unit,
     openAppearanceOptions: () -> Unit,
     openDeviceDetails: () -> Unit,
+    toggleClipboard: () -> Unit,
+    toggleNotifications: () -> Unit,
     openMessages: () -> Unit,
     openTransfers: () -> Unit
 ) {
-    Column(Modifier.fillMaxSize().verticalScroll(scrollState), verticalArrangement = Arrangement.spacedBy(26.dp)) {
-        HomeHero(model.status, model.connected, openAppearanceOptions)
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            DeviceCard(model.macName ?: "Your Mac", model.connected, openDeviceDetails)
-            ClipboardCard(model)
-            TransfersEntry(model, chooseFile, openTransfers)
-            CompactTransferBar(model, openTransfers)
-            MessagesCard(openMessages)
+    val macName = model.macName ?: "Your Mac"
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        DashboardHeader(
+            status = if (model.connected) "Connected" else "Reconnecting",
+            connected = model.connected,
+            openAppearance = openAppearanceOptions
+        ) {
+            DashboardConnection(macName, model.connected, model.status, openDeviceDetails)
+            DashboardControls(
+                clipboardEnabled = model.clipboardRequested,
+                toggleClipboard = toggleClipboard,
+                notificationsEnabled = model.notificationsRequested,
+                toggleNotifications = toggleNotifications
+            )
+            model.clipboardError?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+            if (model.clipboardRequested) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "Clipboard actions",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            FilledTonalButton(
+                                onClick = model::sendClipboard,
+                                enabled = model.connected && !model.sendingClipboard,
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text("Send to Mac", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        model.clipboardSendStatus?.let {
+                            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("Auto-send to Mac", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Send new text copies when Continuity is open.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = model.autoSendClipboard,
+                                onCheckedChange = model::setAutoSendClipboardEnabled,
+                                modifier = Modifier.semantics { contentDescription = "Auto-send clipboard to Mac" }
+                            )
+                        }
+                    }
+                }
+            }
         }
-    }
-}
 
-@Composable
-private fun MessagesCard(onClick: () -> Unit) = ContinuityCard(
-    modifier = Modifier.clickable(onClick = onClick)
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        DeviceBadge("✉")
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text("Messages", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text("Send and receive text", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall)
+        GoogleSectionLabel("Screen & Workspace")
+
+        WirelessScreenCard(model.connected)
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            DashboardPageLink("Messages", "Chat with your Mac", DashboardIcon.Message, openMessages)
+            DashboardPageLink("Transfers", "Progress and history", DashboardIcon.Send, openTransfers)
+            CompactTransferBar(model, openTransfers)
         }
-        Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 30.sp, fontWeight = FontWeight.Light)
+
+        DashboardSendFile(
+            enabled = model.connected && model.filesAvailable && !model.sendingFile,
+            send = chooseFile
+        )
     }
 }
 
@@ -287,42 +402,73 @@ private fun MessagesScreen(model: PhoneModel, onBack: () -> Unit) {
         }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
-        SectionHeader("Messages", onBack)
+        SectionHeader(
+            title = "Messages",
+            onBack = onBack,
+            trailing = {
+                GoogleStatusPill(
+                    text = if (model.connected) "Online" else "Offline",
+                    tone = if (model.connected) GoogleTone.Connected else GoogleTone.Neutral
+                )
+            }
+        )
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
             val bubbleWidth = maxWidth * 0.82f
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 state = scroll,
-                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Bottom)
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
+                contentPadding = PaddingValues(vertical = 8.dp)
             ) {
                 if (messages.isEmpty()) {
                     item {
-                        Text("No messages yet", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = 8.dp))
+                        Box(
+                            Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "No messages yet",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
                     }
                 }
                 items(messages, key = { it.id }) { message -> ChatBubble(message, bubbleWidth) }
             }
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = model.draft,
                     onValueChange = { model.draft = it },
                     placeholder = { Text("Message to your Mac") },
                     modifier = Modifier.weight(1f).semantics { contentDescription = "Message to your Mac" },
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(26.dp),
                     maxLines = 3,
-                    isError = model.draft.isNotEmpty() && !draftIsValid
+                    isError = model.draft.isNotEmpty() && !draftIsValid,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+                    )
                 )
                 Button(
                     onClick = model::send,
                     enabled = model.connected && model.draft.isNotBlank() && draftIsValid,
-                    modifier = Modifier.size(48.dp).semantics { contentDescription = "Send message" },
+                    modifier = Modifier.size(50.dp).semantics { contentDescription = "Send message" },
                     shape = CircleShape,
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    Text("↑", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                    DashboardSymbol(
+                        DashboardIcon.ArrowUp,
+                        if (model.connected && model.draft.isNotBlank() && draftIsValid) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        },
+                        Modifier.size(20.dp)
+                    )
                 }
             }
             val status = when {
@@ -331,8 +477,12 @@ private fun MessagesScreen(model: PhoneModel, onBack: () -> Unit) {
                 else -> null
             }
             if (status != null) {
-                Text(status, modifier = Modifier.padding(start = 8.dp, top = 4.dp),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    status,
+                    modifier = Modifier.padding(start = 12.dp, top = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -342,175 +492,98 @@ private fun MessagesScreen(model: PhoneModel, onBack: () -> Unit) {
 private fun ChatBubble(message: ChatMessage, maxWidth: Dp) {
     val alignment = if (message.outgoing) Alignment.End else Alignment.Start
     val colors = MaterialTheme.colorScheme
-    val time = DateUtils.formatDateTime(LocalContext.current, message.time,
-        DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH)
+    val time = DateUtils.formatDateTime(
+        LocalContext.current,
+        message.time,
+        DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH
+    )
+    val bubbleShape = if (message.outgoing) {
+        RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
+    } else {
+        RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 20.dp)
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = alignment) {
-        Column(
-            Modifier.widthIn(max = maxWidth)
-                .background(if (message.outgoing) colors.primary else colors.surface, RoundedCornerShape(16.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+        Surface(
+            modifier = Modifier.widthIn(max = maxWidth),
+            shape = bubbleShape,
+            color = if (message.outgoing) colors.primary else colors.surfaceVariant
         ) {
-            SelectionContainer {
-                Text(message.text, color = if (message.outgoing) colors.onPrimary else colors.onSurface)
-            }
-        }
-        Text("${if (message.outgoing) "You" else "Mac"} · $time",
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
-            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun SectionHeader(title: String, onBack: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        TextButton(onClick = onBack) { Text("‹  Back", fontSize = 16.sp) }
-        Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-private fun HomeHero(status: String, connected: Boolean = false, openAppearance: (() -> Unit)? = null) {
-    val shape = RoundedCornerShape(22.dp)
-    Box(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 10.dp)
-            .clip(shape).background(HeaderGradient)
-    ) {
-        Canvas(Modifier.matchParentSize()) {
-            val center = Offset(size.width * 0.84f, size.height * 0.55f)
-            val radius = size.width * 0.48f
-            drawCircle(
-                Brush.radialGradient(
-                    listOf(ContinuityBlue.copy(alpha = 0.26f), Color.Transparent), center, radius
-                ),
-                radius = radius,
-                center = center
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().heightIn(min = 136.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f).padding(vertical = 16.dp)) {
-                Text("Continuity", color = Color.White, fontFamily = FontFamily.Cursive,
-                    fontSize = 38.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(5.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (connected) {
-                        Box(Modifier.size(7.dp).background(ContinuitySuccess, CircleShape))
-                        Spacer(Modifier.width(7.dp))
-                    }
-                    Text(status, color = Color(0xFFD4DFEF), style = MaterialTheme.typography.bodyMedium)
+            Box(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                SelectionContainer {
+                    Text(
+                        message.text,
+                        color = if (message.outgoing) colors.onPrimary else colors.onSurface,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             }
-            Spacer(Modifier.width(12.dp))
-            HeaderDevices(Modifier.size(width = 96.dp, height = 70.dp))
         }
-        if (openAppearance != null) {
-            TextButton(
-                onClick = openAppearance,
-                modifier = Modifier.align(Alignment.TopEnd).padding(end = 8.dp)
-                    .semantics { contentDescription = "Appearance" },
-                colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
-            ) { Text("•••", fontSize = 18.sp, letterSpacing = 2.sp) }
-        }
-    }
-}
-
-@Composable
-private fun HeaderDevices(modifier: Modifier = Modifier) {
-    Canvas(modifier) {
-        fun point(x: Float, y: Float) = Offset(size.width * x, size.height * y)
-        val outline = Color(0xFF9EC5FF)
-        val stroke = 1.5.dp.toPx()
-        val corner = CornerRadius(5.dp.toPx())
-
-        drawRoundRect(outline.copy(alpha = 0.65f), point(0.09f, 0.24f),
-            Size(size.width * 0.55f, size.height * 0.45f), corner, style = Stroke(stroke))
-        drawLine(outline.copy(alpha = 0.65f), point(0.04f, 0.76f), point(0.68f, 0.76f),
-            strokeWidth = stroke, cap = StrokeCap.Round)
-        drawRoundRect(Color(0xFF1F3855), point(0.61f, 0.46f),
-            Size(size.width * 0.24f, size.height * 0.47f), corner)
-        drawRoundRect(outline, point(0.61f, 0.46f),
-            Size(size.width * 0.24f, size.height * 0.47f), corner, style = Stroke(stroke))
-        drawLine(outline, point(0.69f, 0.84f), point(0.77f, 0.84f),
-            strokeWidth = stroke, cap = StrokeCap.Round)
-        drawCircle(outline, radius = 2.dp.toPx(), center = point(0.75f, 0.23f))
-        drawCircle(outline.copy(alpha = 0.45f), radius = 1.5.dp.toPx(), center = point(0.87f, 0.31f))
-    }
-}
-
-@Composable
-private fun DeviceCard(name: String, connected: Boolean, onClick: () -> Unit) = ContinuityCard(
-    modifier = Modifier.clickable(onClick = onClick)
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        MacDeviceArtwork()
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(2.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(if (connected) ContinuitySuccess else MaterialTheme.colorScheme.onSurfaceVariant))
-                Spacer(Modifier.width(7.dp))
-                Text(if (connected) "Connected" else "Waiting to reconnect", color = if (connected) ContinuitySuccess else MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 30.sp, fontWeight = FontWeight.Light)
-    }
-}
-
-@Composable
-private fun ClipboardCard(model: PhoneModel) = ContinuityCard {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        DeviceBadge("▣")
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text("Clipboard sharing", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(if (model.clipboardRequested) "Copied Mac text is ready to paste here" else "Keep copied text on your Mac", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-        }
-        Switch(
-            checked = model.clipboardRequested,
-            onCheckedChange = model::setClipboardEnabled,
-            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ContinuityBlue),
-            modifier = Modifier.semantics { contentDescription = "Clipboard sharing" }
+        Text(
+            "${if (message.outgoing) "You" else "Mac"} · $time",
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant
         )
     }
-    model.clipboardError?.let { Text(it, color = ContinuityDanger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 10.dp)) }
+}
+
+@Composable
+private fun SectionHeader(
+    title: String,
+    onBack: () -> Unit,
+    trailing: @Composable () -> Unit = {}
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier.size(44.dp).semantics { contentDescription = "Back" }
+        ) {
+            Box(
+                Modifier.size(36.dp).background(colors.surfaceVariant, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                DashboardSymbol(DashboardIcon.ArrowBack, colors.onSurface, Modifier.size(18.dp))
+            }
+        }
+        Text(
+            title,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f)
+        )
+        trailing()
+    }
 }
 
 @Composable
 private fun SendFilesButton(enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
     Button(
-        onClick = onClick, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp),
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+        shape = CircleShape,
         colors = ButtonDefaults.buttonColors(
-            containerColor = ContinuityViolet,
-            contentColor = Color.White,
-            disabledContainerColor = ContinuityViolet.copy(alpha = 0.35f),
-            disabledContentColor = Color.White.copy(alpha = 0.55f)
+            containerColor = colors.primary,
+            contentColor = colors.onPrimary,
+            disabledContainerColor = colors.surfaceVariant,
+            disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.55f)
         )
     ) {
-        Text("⌁", fontSize = 22.sp); Spacer(Modifier.width(8.dp)); Text("Send files", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-    }
-}
-
-@Composable
-private fun TransfersEntry(model: PhoneModel, chooseFile: () -> Unit, openTransfers: () -> Unit) =
-    ContinuityCard(modifier = Modifier.clickable(onClick = openTransfers)) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text("Transfers ›", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text("Progress and history", style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        SendFilesButton(model.connected && model.filesAvailable && !model.sendingFile, chooseFile)
+        DashboardSymbol(
+            DashboardIcon.Send,
+            if (enabled) colors.onPrimary else colors.onSurfaceVariant.copy(alpha = 0.55f),
+            Modifier.size(19.dp)
+        )
+        Spacer(Modifier.width(10.dp))
+        Text("Send files", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
     }
 }
 
@@ -524,18 +597,24 @@ private fun CompactTransferBar(model: PhoneModel, openTransfers: () -> Unit) {
         sending != null -> "Sending file"
         else -> "Receiving file"
     }
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(onClick = openTransfers)
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = openTransfers),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (progress?.finishing == false) progress.fraction?.let {
-                Text("${(it * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (progress?.finishing == false) progress.fraction?.let {
+                    Text("${(it * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                }
             }
+            Spacer(Modifier.height(6.dp))
+            TransferProgressBar(progress, label, height = 6.dp)
         }
-        Spacer(Modifier.height(5.dp))
-        TransferProgressBar(progress, label, height = 5.dp)
     }
 }
 
@@ -544,8 +623,8 @@ private fun TransfersScreen(model: PhoneModel, chooseFile: () -> Unit, onBack: (
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         SectionHeader("Transfers", onBack)
         Column(
-            Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            Modifier.padding(horizontal = 18.dp).padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             SendFilesButton(model.connected && model.filesAvailable && !model.sendingFile, chooseFile)
             TransferDetails(model)
@@ -558,13 +637,13 @@ private fun TransfersScreen(model: PhoneModel, chooseFile: () -> Unit, onBack: (
 private fun TransferDetails(model: PhoneModel) {
     val sending = model.sendProgress
     val receiving = model.receiveProgress
-    if (sending != null) ContinuityCard(prominent = true) {
+    if (sending != null) GoogleCard(prominent = true) {
         ActiveTransfer("Sending file", sending, model.fileStatus, model.canCancelFile, model::cancelFile)
     }
-    if (receiving != null) ContinuityCard(prominent = true) {
+    if (receiving != null) GoogleCard(prominent = true) {
         ActiveTransfer("Receiving file", receiving, null, false, {})
     }
-    if (sending == null && receiving == null) ContinuityCard {
+    if (sending == null && receiving == null) GoogleCard {
         InactiveTransfer(
             availability = when (model.fileLimit) {
                 Wire.fileLimit -> "Ready for files of any size."
@@ -576,31 +655,68 @@ private fun TransferDetails(model: PhoneModel) {
         )
     }
     if (sending == null && receiving != null) model.fileStatus?.let {
-        Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
-    model.receiveFileError?.let { Text(it, color = ContinuityDanger) }
+    model.receiveFileError?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    }
 }
 
 @Composable
 private fun InactiveTransfer(availability: String, showUpdateWarning: Boolean, status: String?) {
-    Text("No transfer in progress", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Text("No transfer in progress", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     Spacer(Modifier.height(12.dp))
-    TransferProgressBar(null, "No transfer in progress", height = 9.dp)
-    Text(availability, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 9.dp))
-    if (showUpdateWarning) Text("Update the Mac app to send files.", color = ContinuityDanger, modifier = Modifier.padding(top = 8.dp))
-    status?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
+    TransferProgressBar(null, "No transfer in progress", height = 8.dp)
+    Text(
+        availability,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier.padding(top = 10.dp)
+    )
+    if (showUpdateWarning) {
+        Text(
+            "Update the Mac app to send files.",
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+    status?.let {
+        Text(
+            it,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
 }
 
 @Composable
-private fun ActiveTransfer(title: String, progress: PhoneConnection.Progress, status: String?, canCancel: Boolean, cancel: () -> Unit) {
+private fun ActiveTransfer(
+    title: String,
+    progress: PhoneConnection.Progress,
+    status: String?,
+    canCancel: Boolean,
+    cancel: () -> Unit
+) {
     val total = progress.total
     val context = LocalContext.current
-    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-    progress.name?.let { Text(it, modifier = Modifier.padding(top = 4.dp), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    progress.name?.let {
+        Text(it, modifier = Modifier.padding(top = 4.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
     Spacer(Modifier.height(6.dp))
-    Text(if (total != null) "${Formatter.formatShortFileSize(context, progress.bytes)} of ${Formatter.formatShortFileSize(context, total)}" else Formatter.formatShortFileSize(context, progress.bytes), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(
+        if (total != null) {
+            "${Formatter.formatShortFileSize(context, progress.bytes)} of ${Formatter.formatShortFileSize(context, total)}"
+        } else {
+            Formatter.formatShortFileSize(context, progress.bytes)
+        },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall
+    )
     Spacer(Modifier.height(12.dp))
-    TransferProgressBar(progress, title, height = 9.dp)
+    TransferProgressBar(progress, title, height = 8.dp)
     if (!progress.finishing) {
         var now by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
         LaunchedEffect(Unit) {
@@ -616,44 +732,91 @@ private fun ActiveTransfer(title: String, progress: PhoneConnection.Progress, st
         val time = progress.estimatedSeconds?.takeUnless { waiting }?.let { DateUtils.formatElapsedTime(it) }
         Text(
             if (time == null) speed else "$speed  ·  About $time remaining",
-            modifier = Modifier.padding(top = 9.dp),
+            modifier = Modifier.padding(top = 10.dp),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
-    status?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 9.dp)) }
-    if (canCancel) TextButton(onClick = cancel, modifier = Modifier.padding(top = 6.dp)) { Text("Cancel transfer", color = ContinuityDanger) }
+    status?.let {
+        Text(
+            it,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+    if (canCancel) {
+        FilledTonalButton(
+            onClick = cancel,
+            modifier = Modifier.padding(top = 10.dp),
+            shape = CircleShape,
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.error
+            )
+        ) {
+            Text("Cancel transfer", fontWeight = FontWeight.SemiBold)
+        }
+    }
 }
 
 @Composable
 private fun TransferProgressBar(progress: PhoneConnection.Progress?, label: String, height: Dp) {
     val bar = Modifier.fillMaxWidth().height(height).clip(CircleShape).semantics { contentDescription = label }
-    val track = MaterialTheme.colorScheme.surfaceVariant
+    val colors = MaterialTheme.colorScheme
+    val track = colors.surfaceVariant
     val fraction = progress?.fraction
     if (progress == null || (fraction != null && !progress.finishing)) {
         LinearProgressIndicator(
             progress = { fraction ?: 0f },
             modifier = bar,
-            color = ContinuityViolet,
-            trackColor = track
+            color = colors.primary,
+            trackColor = track,
+            strokeCap = StrokeCap.Round
         )
     } else {
-        LinearProgressIndicator(modifier = bar, color = ContinuityViolet, trackColor = track)
+        LinearProgressIndicator(
+            modifier = bar,
+            color = colors.primary,
+            trackColor = track,
+            strokeCap = StrokeCap.Round
+        )
     }
 }
 
 @Composable
 private fun LatestActivity(model: PhoneModel) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Recent transfers", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        ContinuityCard {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var openingFile by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        GoogleSectionLabel("Recent transfers")
+        GoogleCard {
             if (model.recentTransfers.isEmpty()) {
                 Text("No completed transfers yet", fontWeight = FontWeight.SemiBold)
-                Text("Files you send or receive will appear here.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 3.dp))
+                Text(
+                    "Files you send or receive will appear here.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             } else {
                 model.recentTransfers.forEachIndexed { index, transfer ->
-                    if (index > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
-                    RecentTransferRow(transfer)
+                    if (index > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    RecentTransferRow(transfer, enabled = !openingFile) {
+                        if (!openingFile) {
+                            openingFile = true
+                            scope.launch {
+                                try {
+                                    openTransferFile(context, transfer)?.let { message ->
+                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                    }
+                                } finally {
+                                    openingFile = false
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -661,12 +824,23 @@ private fun LatestActivity(model: PhoneModel) {
 }
 
 @Composable
-private fun RecentTransferRow(transfer: TransferRecord) {
+private fun RecentTransferRow(transfer: TransferRecord, enabled: Boolean, onOpen: () -> Unit) {
     val relativeTime = DateUtils.getRelativeTimeSpanString(
         transfer.completedAt, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS
     )
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        DeviceBadge(if (transfer.sent) "↑" else "↓")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled, onClickLabel = "Open file", role = Role.Button, onClick = onOpen),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GoogleIconBadge(
+            icon = if (transfer.sent) DashboardIcon.ArrowUp else DashboardIcon.ArrowDown,
+            tone = if (transfer.sent) GoogleTone.Primary else GoogleTone.Connected,
+            size = 40.dp,
+            iconSize = 18.dp
+        )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(transfer.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -676,26 +850,69 @@ private fun RecentTransferRow(transfer: TransferRecord) {
                 style = MaterialTheme.typography.bodySmall
             )
         }
+        Spacer(Modifier.width(8.dp))
+        DashboardSymbol(DashboardIcon.Chevron, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(18.dp))
     }
 }
 
 @Composable
-private fun PairingHome(model: PhoneModel) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        HomeHero(model.status)
-        Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Connect your Mac", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Open Continuity on your Mac, create a pairing code, then scan or paste it here.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            ScannerButton(model::pair)
-            OutlinedTextField(
-                value = model.pairingCode, onValueChange = { model.pairingCode = it }, modifier = Modifier.fillMaxWidth(),
-                label = { Text("Pairing code") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, shape = RoundedCornerShape(16.dp)
+private fun PairingHome(model: PhoneModel, openAppearance: () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        DashboardHeader(model.status, connected = false, openAppearance = openAppearance) {
+            Text(
+                "Pair once over local Wi-Fi to share files, clipboard, notifications, SMS, photos, and screen mirroring.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Button(
-                onClick = { model.pair(model.pairingCode) }, enabled = model.pairingCode.isNotBlank(), modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                shape = RoundedCornerShape(15.dp), colors = ButtonDefaults.buttonColors(containerColor = ContinuityViolet)
-            ) { Text("Pair with code", fontWeight = FontWeight.Bold) }
-            if (model.pairing) TextButton(onClick = model::forget) { Text("Cancel pairing") }
+        }
+
+        GoogleCard(cornerRadius = 26.dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GoogleIconBadge(icon = DashboardIcon.QrCode, tone = GoogleTone.Primary, size = 44.dp, iconSize = 21.dp)
+                    Column {
+                        Text("Connect your Mac", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                        Text("Local network pairing", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Text(
+                    "Open Continuity on your Mac, create a pairing code, then scan or paste it below.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                ScannerButton(model::pair)
+                OutlinedTextField(
+                    value = model.pairingCode,
+                    onValueChange = { model.pairingCode = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Pairing code") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp)
+                )
+                Button(
+                    onClick = { model.pair(model.pairingCode) },
+                    enabled = model.pairingCode.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    shape = CircleShape
+                ) {
+                    Text("Pair with code", fontWeight = FontWeight.SemiBold)
+                }
+                if (model.pairing) {
+                    TextButton(onClick = model::forget) {
+                        Text("Cancel pairing")
+                    }
+                }
+            }
         }
     }
 }
@@ -710,43 +927,76 @@ private fun DeviceDetailsScreen(
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         SectionHeader("Device details", onBack)
         Column(
-            modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            modifier = Modifier.padding(horizontal = 18.dp).padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            ContinuityCard {
+            GoogleCard(cornerRadius = 24.dp) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    MacDeviceArtwork()
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(model.macName ?: "Your Mac", style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(8.dp).clip(CircleShape).background(if (model.connected) ContinuitySuccess else MaterialTheme.colorScheme.onSurfaceVariant))
-                            Spacer(Modifier.width(7.dp))
-                            Text(if (model.connected) "Connected" else "Waiting to reconnect", color = if (model.connected) ContinuitySuccess else MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                    MacDeviceArtwork(Modifier.size(width = 56.dp, height = 44.dp).clip(RoundedCornerShape(10.dp)))
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            model.macName ?: "Your Mac",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        GoogleStatusPill(
+                            text = if (model.connected) "Connected" else "Waiting to reconnect",
+                            tone = if (model.connected) GoogleTone.Connected else GoogleTone.Warning
+                        )
                     }
                 }
             }
+
+            GoogleSectionLabel("Features & Permissions", Modifier.padding(top = 6.dp))
+
             NotificationMirrorCard(model)
             ContactsAccessCard()
-            ContinuityCard {
+            WirelessPhotosAccessCard()
+            SmsAccessCard()
+            GoogleCard {
                 val context = LocalContext.current
-                Text("Do Not Disturb", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text("Allow your paired Mac to control Do Not Disturb over Wi-Fi.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }) {
-                    Text("Open Do Not Disturb access")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GoogleIconBadge(icon = DashboardIcon.Moon, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Do Not Disturb", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Allow your paired Mac to control Do Not Disturb over Wi-Fi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) },
+                    shape = CircleShape
+                ) {
+                    Text("Open Do Not Disturb access", fontWeight = FontWeight.SemiBold)
                 }
             }
-            ContinuityCard {
-                Text("Connection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(
-                    if (model.connected) "Automatic discovery is active on this local network." else "Continuity is looking for your Mac on this local network.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 5.dp)
-                )
+
+            GoogleSectionLabel("Network & Trust", Modifier.padding(top = 6.dp))
+
+            GoogleCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GoogleIconBadge(icon = DashboardIcon.Wifi, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Connection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (model.connected) "Automatic discovery is active on this local network."
+                            else "Continuity is looking for your Mac on this local network.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = model.manualMacAddress,
                     onValueChange = { model.manualMacAddress = it },
@@ -755,54 +1005,301 @@ private fun DeviceDetailsScreen(
                     placeholder = { Text("192.168.1.2/50000") },
                     supportingText = { Text("Use this only if automatic discovery cannot find your Mac.") },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp)
+                    shape = RoundedCornerShape(16.dp)
                 )
                 Button(
                     onClick = onReconnect,
-                    modifier = Modifier.padding(top = 10.dp).heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = ContinuityViolet)
-                ) { Text("Reconnect", fontWeight = FontWeight.Bold) }
+                    modifier = Modifier.padding(top = 10.dp).heightIn(min = 46.dp),
+                    shape = CircleShape
+                ) {
+                    Text("Reconnect", fontWeight = FontWeight.SemiBold)
+                }
             }
-            ContinuityCard {
-                Text("Privacy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(
-                    "Only this paired Mac can connect to Continuity on your phone.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 5.dp)
+
+            GoogleCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GoogleIconBadge(icon = DashboardIcon.Shield, tone = GoogleTone.Connected, size = 38.dp, iconSize = 18.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Privacy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Only this paired Mac can connect to Continuity on your phone.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+
+            FilledTonalButton(
+                onClick = onForget,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(min = 48.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.error
                 )
+            ) {
+                Text("Forget this Mac", fontWeight = FontWeight.SemiBold)
             }
-            TextButton(onClick = onForget) { Text("Forget this Mac", color = ContinuityDanger) }
         }
     }
 }
 
 @Composable
-private fun ContactsAccessCard() = ContinuityCard {
+private fun SmsAccessCard() = GoogleCard {
+    val context = LocalContext.current
+    var granted by remember { mutableStateOf(hasSmsAccess(context)) }
+    var denied by remember { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        granted = it
+        denied = !it
+    }
+    var canSend by remember { mutableStateOf(canSendDirectSms(context)) }
+    var sendDenied by remember { mutableStateOf(false) }
+    val sendPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        setDirectSmsEnabled(context, it)
+        canSend = it
+        sendDenied = !it
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        GoogleIconBadge(icon = DashboardIcon.Sms, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("SMS on Mac", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (granted) "Your paired Mac can load recent SMS."
+                else "Allow SMS access to view recent texts on your paired Mac.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    if (!granted) {
+        FilledTonalButton(onClick = { permission.launch(Manifest.permission.READ_SMS) }, shape = CircleShape) {
+            Text("Allow SMS access", fontWeight = FontWeight.SemiBold)
+        }
+    }
+    if (denied) {
+        Text(
+            "SMS access is off. Check Continuity’s app permissions.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+    if (canSend) {
+        Text(
+            "Your paired Mac can send SMS using this phone’s default SMS SIM.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(onClick = { setDirectSmsEnabled(context, false); canSend = false }, shape = CircleShape) {
+            Text("Turn off Mac SMS sending")
+        }
+    } else {
+        FilledTonalButton(onClick = { sendPermission.launch(Manifest.permission.SEND_SMS) }, shape = CircleShape) {
+            Text("Allow sending SMS from Mac", fontWeight = FontWeight.SemiBold)
+        }
+        if (sendDenied) {
+            Text(
+                "Mac sending is off. Check Continuity’s app permissions.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun WirelessScreenCard(connected: Boolean) = GoogleCard {
+    val context = LocalContext.current
+    var linkId by remember { mutableStateOf<String?>(null) }
+    var unavailable by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf(MirrorLink.current.get()?.sharing == true) }
+    var controlsReady by remember { mutableStateOf(MirrorAccessService.instance != null) }
+    LaunchedEffect(connected) {
+        while (true) {
+            sharing = MirrorLink.current.get()?.sharing == true
+            controlsReady = MirrorAccessService.instance != null
+            delay(500)
+        }
+    }
+    val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val data = result.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && data != null && linkId == MirrorLink.current.get()?.id) {
+            context.startForegroundService(
+                Intent(context, ScreenMirrorService::class.java)
+                    .putExtra("link", linkId)
+                    .putExtra("grant", data)
+            )
+            sharing = true
+        }
+        linkId = null
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        GoogleIconBadge(
+            icon = DashboardIcon.ScreenShare,
+            tone = if (sharing) GoogleTone.Connected else GoogleTone.Primary,
+            size = 40.dp,
+            iconSize = 19.dp
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Screen Share", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                if (sharing) {
+                    GoogleStatusPill("Live", GoogleTone.Connected)
+                }
+            }
+            Text(
+                if (sharing) {
+                    if (controlsReady) "Mirroring to your Mac with remote control enabled."
+                    else "Mirroring to your Mac. Tap Screen controls to allow touch/keys from Mac."
+                } else {
+                    if (controlsReady) "Mirror and control your phone screen from your Mac over Wi-Fi."
+                    else "Mirror over Wi-Fi. Enable Screen controls in Accessibility to control from Mac."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+    Spacer(Modifier.height(12.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (sharing) {
+            FilledTonalButton(
+                shape = CircleShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.error
+                ),
+                onClick = {
+                    MirrorLink.current.get()?.stop()
+                    sharing = false
+                }
+            ) {
+                Text("Stop sharing", fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            Button(
+                enabled = connected,
+                shape = CircleShape,
+                onClick = {
+                    val link = MirrorLink.current.get()
+                    unavailable = link == null
+                    if (link != null && !link.sharing) {
+                        linkId = link.id
+                        val manager = context.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+                        consent.launch(
+                            manager.createScreenCaptureIntent(
+                                android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                            )
+                        )
+                    }
+                }
+            ) {
+                Text("Share screen", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        if (controlsReady) {
+            GoogleStatusPill("Controls ready", GoogleTone.Connected)
+        } else {
+            OutlinedButton(
+                shape = CircleShape,
+                onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            ) {
+                Text("Enable controls")
+            }
+        }
+    }
+    if (unavailable) {
+        Text(
+            "Open the latest Continuity build on your Mac and reconnect.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun WirelessPhotosAccessCard() = GoogleCard {
+    val context = LocalContext.current
+    var allowed by remember { mutableStateOf(canBrowsePhotos(context)) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        allowed = canBrowsePhotos(context)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        GoogleIconBadge(icon = DashboardIcon.PhotoLibrary, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Wireless Photos", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Let your paired Mac browse the photos and videos you allow. Originals are sent only when you ask to save them.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    FilledTonalButton(
+        shape = CircleShape,
+        onClick = {
+            permission.launch(
+                arrayOf(
+                    Manifest.permission.READ_MEDIA_IMAGES,
+                    Manifest.permission.READ_MEDIA_VIDEO,
+                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                )
+            )
+        }
+    ) {
+        Text(if (allowed) "Manage photo access" else "Allow photo access", fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun ContactsAccessCard() = GoogleCard {
     val context = LocalContext.current
     var granted by remember { mutableStateOf(canReadPhoneContacts(context)) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         granted = it
     }
-    Text("Contacts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-    Text("Keep a local copy of contact names, numbers, and emails on your paired Mac.",
-        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        GoogleIconBadge(icon = DashboardIcon.Contacts, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Contacts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Keep a local copy of contact names, numbers, and emails on your paired Mac.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
     if (!granted) {
-        TextButton(onClick = { permission.launch(Manifest.permission.READ_CONTACTS) }) {
-            Text("Allow Contacts access")
+        Spacer(Modifier.height(10.dp))
+        FilledTonalButton(
+            shape = CircleShape,
+            onClick = { permission.launch(Manifest.permission.READ_CONTACTS) }
+        ) {
+            Text("Allow Contacts access", fontWeight = FontWeight.SemiBold)
         }
     }
 }
 
 @Composable
-private fun NotificationMirrorCard(model: PhoneModel) = ContinuityCard {
+private fun NotificationMirrorCard(model: PhoneModel) = GoogleCard {
     val context = LocalContext.current
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 8.dp)) {
-            Text("Mirror notifications", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text("Show new phone alerts in Continuity on your paired Mac.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        GoogleIconBadge(icon = DashboardIcon.Bell, tone = GoogleTone.Primary, size = 38.dp, iconSize = 18.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Mirror notifications", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Show new phone alerts in Continuity on your paired Mac.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
         Switch(
             checked = model.notificationsRequested,
@@ -811,8 +1308,12 @@ private fun NotificationMirrorCard(model: PhoneModel) = ContinuityCard {
         )
     }
     if (model.notificationsRequested && !model.notificationAccess) {
-        TextButton(onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) {
-            Text("Open notification access settings")
+        Spacer(Modifier.height(10.dp))
+        FilledTonalButton(
+            shape = CircleShape,
+            onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        ) {
+            Text("Open notification access settings", fontWeight = FontWeight.SemiBold)
         }
     } else if (model.notificationsRequested && !model.canMirrorNotifications) {
         Text(
@@ -823,7 +1324,7 @@ private fun NotificationMirrorCard(model: PhoneModel) = ContinuityCard {
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 5.dp)
+            modifier = Modifier.padding(top = 8.dp)
         )
     }
 }
@@ -832,22 +1333,37 @@ private fun NotificationMirrorCard(model: PhoneModel) = ContinuityCard {
 private fun AppearanceOptionsDialog(
     darkTheme: Boolean,
     onDarkThemeChange: (Boolean) -> Unit,
+    onAddClipboardTile: () -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
-        onDismissRequest = onDismiss, title = { Text("Appearance") },
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text("Appearance", fontWeight = FontWeight.SemiBold) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Dark mode", fontWeight = FontWeight.SemiBold)
-                        Text("Use the midnight Continuity theme", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "Use the dark Google Material theme",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
                     Switch(checked = darkTheme, onCheckedChange = onDarkThemeChange)
                 }
+                FilledTonalButton(onClick = onAddClipboardTile, shape = CircleShape) {
+                    Text("Add Clipboard to Quick Settings", fontWeight = FontWeight.SemiBold)
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } }
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", fontWeight = FontWeight.SemiBold)
+            }
+        }
     )
 }
 
@@ -855,46 +1371,39 @@ private fun AppearanceOptionsDialog(
 private fun ShareFileDialog(model: PhoneModel) {
     val ready = model.filesAvailable && !model.sendingFile
     AlertDialog(
-        onDismissRequest = model::dismissSharedFile, title = { Text("Send shared file to your Mac?") },
-        text = { Text(when {
-            model.sendingFile -> "Wait for the current transfer to finish."
-            !model.connected -> "Waiting for your Mac to connect."
-            !model.filesAvailable -> "Update Continuity on the Mac to send files."
-            else -> "Your Mac will save the file in Downloads / Continuity."
-        }) },
-        confirmButton = { TextButton(onClick = model::sendSharedFile, enabled = ready) { Text("Send to Mac") } },
-        dismissButton = { TextButton(onClick = model::dismissSharedFile) { Text("Cancel") } }
+        onDismissRequest = model::dismissSharedFile,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text("Send shared file to your Mac?", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Text(
+                when {
+                    model.sendingFile -> "Wait for the current transfer to finish."
+                    !model.connected -> "Waiting for your Mac to connect."
+                    !model.filesAvailable -> "Update Continuity on the Mac to send files."
+                    else -> "Your Mac will save the file in Downloads / Continuity."
+                }
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = model::sendSharedFile, enabled = ready) {
+                Text("Send to Mac", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = model::dismissSharedFile) {
+                Text("Cancel")
+            }
+        }
     )
 }
 
 @Composable
-private fun ContinuityCard(
-    prominent: Boolean = false,
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    Card(
-        modifier = modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (prominent) 3.dp else 1.dp),
-        border = if (prominent) BorderStroke(1.dp, ContinuityViolet.copy(alpha = 0.25f)) else null
-    ) { Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), content = content) }
-}
-
-@Composable
-private fun MacDeviceArtwork() {
+internal fun MacDeviceArtwork(modifier: Modifier = Modifier.size(width = 54.dp, height = 42.dp)) {
     Image(
         painter = painterResource(R.drawable.mac_device_artwork),
         contentDescription = null,
-        modifier = Modifier.size(width = 54.dp, height = 42.dp).clipToBounds().scale(1.6f),
+        modifier = modifier.clipToBounds().scale(1.6f),
         contentScale = ContentScale.Crop
     )
-}
-
-@Composable
-private fun DeviceBadge(symbol: String) {
-    Box(Modifier.width(54.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(46.dp).background(MaterialTheme.colorScheme.surfaceVariant, CircleShape), contentAlignment = Alignment.Center) {
-            Text(symbol, color = ContinuityViolet, fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
-        }
-    }
 }

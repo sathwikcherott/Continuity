@@ -17,7 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-internal data class TransferRecord(val name: String, val sent: Boolean, val completedAt: Long)
+internal data class TransferRecord(val name: String, val sent: Boolean, val completedAt: Long, val uri: Uri? = null)
 internal data class ChatMessage(val id: String, val text: String, val outgoing: Boolean, val time: Long)
 private const val ChatHistoryLimit = 200
 
@@ -31,6 +31,11 @@ internal class PhoneModel(private val app: Application) {
     private val macNameKey = "macNameV1"
     private val routeKey = "macRouteV1"
     private val clipboardKey = "receiveMacClipboardV1"
+    private val autoSendClipboardKey = "autoSendPhoneClipboardV1"
+    private var clipboardFocus = false
+    private var lastClipboardTimestamp = 0L
+    var autoSendClipboard by mutableStateOf(prefs.getBoolean(autoSendClipboardKey, false))
+        private set
     private val darkThemeKey = "darkThemeV1"
     private val transferHistoryKey = "transferHistoryV1"
     private val chatHistoryKey = "chatHistoryV1"
@@ -52,6 +57,12 @@ internal class PhoneModel(private val app: Application) {
         private set
     var clipboardError by mutableStateOf<String?>(null)
         private set
+    var clipboardSendStatus by mutableStateOf<String?>(null)
+        private set
+    var sendingClipboard by mutableStateOf(false)
+        private set
+    private var clipboardUploadSupported = false
+    private var selectedTextFeedback: ((String) -> Unit)? = null
     var darkTheme by mutableStateOf(prefs.getBoolean(darkThemeKey, true))
         private set
 
@@ -68,6 +79,11 @@ internal class PhoneModel(private val app: Application) {
     var chatMessages by mutableStateOf(loadChat())
         private set
     var draft by mutableStateOf("")
+    var pendingSmsDraft by mutableStateOf<SmsDraft?>(null)
+        private set
+
+    fun dismissSmsDraft() { pendingSmsDraft = null }
+
     var pairingCode by mutableStateOf("")
     var manualMacAddress by mutableStateOf(prefs.getString(routeKey, "") ?: "")
     var fileLimit by mutableStateOf<Long?>(null)
@@ -117,7 +133,10 @@ internal class PhoneModel(private val app: Application) {
     }
 
     fun forget() {
+        setDirectSmsEnabled(app, false)
+        setAutoSendClipboardEnabled(false)
         setClipboardEnabled(false)
+        finishSelectedTextCopy("The Mac pairing was removed.")
         setNotificationsEnabled(false)
         val removed = synchronized(trustLock) {
             generation++
@@ -126,6 +145,8 @@ internal class PhoneModel(private val app: Application) {
         run?.stop()
         run = null
         connected = false
+        sendingClipboard = false
+        clipboardUploadSupported = false
         paired = !removed && prefs.contains(peerKey)
         if (!paired) macName = null
         pairing = false
@@ -144,8 +165,10 @@ internal class PhoneModel(private val app: Application) {
         cancelAvailable = false
         cancelling = false
         sharedFile = null
+        pendingSmsDraft = null
         manualMacAddress = ""
         status = if (paired) "Could not remove saved pairing. Try again." else "Pair with your Mac"
+        ClipboardTileService.refresh(app)
     }
 
     fun refreshNotificationAccess() {
@@ -187,11 +210,18 @@ internal class PhoneModel(private val app: Application) {
         clipboardError = null
         prefs.edit().putBoolean(clipboardKey, enabled).apply()
         if (enabled) {
+            lastClipboardTimestamp = System.currentTimeMillis()
             ensureClipboardService()
         } else {
             run?.receiveClipboard = false
+            if (run?.clipboardOutbound?.poll() != null) {
+                sendingClipboard = false
+                finishSelectedTextCopy("Clipboard sharing was turned off.")
+            }
+            clipboardSendStatus = null
             if (clipboardServiceActive) app.stopService(Intent(app, ClipboardLinkService::class.java))
         }
+        ClipboardTileService.refresh(app)
     }
 
     fun setDarkThemeEnabled(enabled: Boolean) {
@@ -231,7 +261,79 @@ internal class PhoneModel(private val app: Application) {
             app.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
         } catch (_: SecurityException) {
             clipboardError = "Android blocked a clipboard update. Open Continuity and try a new copy."
+        } catch (_: RuntimeException) {
+            clipboardError = "This clipboard text is larger than Android allows in system clipboard."
         }
+    }
+
+    fun setAutoSendClipboardEnabled(enabled: Boolean) {
+        autoSendClipboard = enabled
+        lastClipboardTimestamp = System.currentTimeMillis()
+        prefs.edit().putBoolean(autoSendClipboardKey, enabled).apply()
+    }
+
+    fun clipboardFocusChanged(focused: Boolean) {
+        clipboardFocus = focused
+        sendNewClipboardIfFocused()
+    }
+
+    fun sendNewClipboardIfFocused() {
+        if (clipboardFocus && autoSendClipboard && clipboardUploadSupported) {
+            sendClipboard(automatic = true)
+        }
+    }
+
+    fun sendClipboard() = sendClipboard(automatic = false)
+
+    private fun sendClipboard(automatic: Boolean) {
+        if (!connected || !clipboardRequested || sendingClipboard) return
+        if (!clipboardUploadSupported) {
+            clipboardSendStatus = "Update Continuity on your Mac to send your phone clipboard."
+            return
+        }
+        val clip = try {
+            app.getSystemService(ClipboardManager::class.java).primaryClip
+        } catch (_: SecurityException) {
+            null
+        }
+        val timestamp = clip?.description?.timestamp ?: 0L
+        if (automatic && timestamp <= lastClipboardTimestamp) return
+        if (clip?.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) {
+            if (!automatic) clipboardSendStatus = "Protected clipboard contents stay on your phone."
+            return
+        }
+        val text = clip?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.text?.toString()
+        if (text.isNullOrEmpty() || text.startsWith("privcont://pair/") ||
+            !Charsets.UTF_8.newEncoder().canEncode(text)) {
+            if (!automatic) clipboardSendStatus = "Copy plain text and try again."
+            return
+        }
+        if (enqueueClipboard(text)) lastClipboardTimestamp = maxOf(lastClipboardTimestamp, timestamp)
+    }
+
+    fun copySelectedTextToMac(text: String?, feedback: (String) -> Unit) {
+        when {
+            !connected -> feedback("Connect Continuity to your Mac first.")
+            !clipboardRequested -> feedback("Turn on Clip in Continuity first.")
+            !clipboardUploadSupported -> feedback("Update Continuity on your Mac to use Copy to Mac.")
+            sendingClipboard -> feedback("A clipboard send is already in progress. Try again shortly.")
+            text.isNullOrBlank() || text.startsWith("privcont://pair/") ||
+                !Charsets.UTF_8.newEncoder().canEncode(text) -> feedback("Select plain text.")
+            enqueueClipboard(text) -> selectedTextFeedback = feedback
+            else -> feedback("Couldn’t send the selected text. Try again.")
+        }
+    }
+
+    private fun enqueueClipboard(text: String): Boolean {
+        sendingClipboard = run?.enqueueClipboard(text) == true
+        clipboardSendStatus = if (sendingClipboard) "Sending clipboard…" else "Couldn’t send the clipboard. Try again."
+        return sendingClipboard
+    }
+
+    private fun finishSelectedTextCopy(message: String) {
+        val feedback = selectedTextFeedback
+        selectedTextFeedback = null
+        feedback?.invoke(message)
     }
 
     fun send() {
@@ -286,6 +388,10 @@ internal class PhoneModel(private val app: Application) {
         val current = synchronized(trustLock) { ++generation }
         run?.stop()
         connected = false
+        sendingClipboard = false
+        finishSelectedTextCopy("Connection changed. Try Copy to Mac again.")
+        clipboardSendStatus = null
+        clipboardUploadSupported = false
         fun update(action: () -> Unit) = app.mainExecutor.execute {
             if (current == generation) action()
         }
@@ -302,6 +408,13 @@ internal class PhoneModel(private val app: Application) {
             status = { value ->
                 update {
                     connected = false
+                    clipboardUploadSupported = false
+                    if (sendingClipboard) {
+                        sendingClipboard = false
+                        clipboardSendStatus = "Connection interrupted. Send your clipboard again after reconnecting."
+                        finishSelectedTextCopy("Connection interrupted. Try Copy to Mac again.")
+                    }
+                    pendingSmsDraft = null
                     notificationsSupported = false
                     updateNotificationLink()
                     fileLimit = null
@@ -321,12 +434,15 @@ internal class PhoneModel(private val app: Application) {
                     }
                 }
             },
-            ready = { files, cancel, name, notifications ->
+            ready = { files, cancel, name, notifications, clipboardUpload ->
                 update {
+                    val wasPaired = paired
                     paired = true
                     pairing = false
                     manualMacAddress = route?.encode() ?: manualMacAddress
                     connected = true
+                    clipboardUploadSupported = clipboardUpload
+                    lastClipboardTimestamp = System.currentTimeMillis()
                     notificationsSupported = notifications
                     updateNotificationLink()
                     if (name != null && name != macName) {
@@ -336,19 +452,41 @@ internal class PhoneModel(private val app: Application) {
                     fileLimit = files
                     cancelAvailable = cancel
                     status = "Mac connected"
-                    setClipboardEnabled(true)
+                    if (!wasPaired || !prefs.contains(clipboardKey)) {
+                        setClipboardEnabled(true)
+                    } else {
+                        ensureClipboardService()
+                    }
                 }
             },
             received = { value -> update { appendChat(value, outgoing = false) } },
+            composeSms = { draft -> update { if (pendingSmsDraft == null) pendingSmsDraft = draft } },
             clipboardReceived = { value -> update { receiveClipboard(value) } },
-            fileReceived = { name -> update {
+            clipboardResult = { result -> update {
+                if (sendingClipboard) {
+                    sendingClipboard = false
+                    val message = when (result) {
+                        "copied" -> "Ready to paste on your Mac."
+                        "disabled" -> "Turn on clipboard sharing in Continuity on your Mac."
+                        else -> "The Mac couldn’t update its clipboard. Try again."
+                    }
+                    clipboardSendStatus = message.takeIf { clipboardRequested }
+                    finishSelectedTextCopy(message)
+                    sendNewClipboardIfFocused()
+                }
+            } },
+            fileReceived = { name, uri -> update {
                 receivedFile = name
                 receiveFileError = null
-                recordTransfer(name, sent = false)
+                recordTransfer(name, sent = false, uri = uri)
             } },
             fileReceiveFailed = { error -> update { receiveFileError = error } },
             fileSent = { value -> update {
-                if (value == "File saved on Mac.") outgoingName?.let { recordTransfer(it, sent = true) }
+                if (value == "File saved on Mac.") {
+                    val file = outgoing
+                    val name = outgoingName
+                    if (file != null && name != null) recordTransfer(name, sent = true, uri = file.uri)
+                }
                 sendingFile = false
                 cancelling = false
                 outgoing = null
@@ -402,20 +540,32 @@ internal class PhoneModel(private val app: Application) {
         val array = JSONArray(prefs.getString(transferHistoryKey, "[]"))
         List(array.length()) { index ->
             val item = array.getJSONObject(index)
-            TransferRecord(item.getString("name"), item.getBoolean("sent"), item.getLong("completedAt"))
+            TransferRecord(item.getString("name"), item.getBoolean("sent"), item.getLong("completedAt"),
+                item.optString("uri").takeIf { it.isNotEmpty() }?.let(Uri::parse))
         }
     }.getOrDefault(emptyList())
 
-    private fun recordTransfer(name: String, sent: Boolean) {
-        val updated = (listOf(TransferRecord(name, sent, System.currentTimeMillis())) + recentTransfers).take(5)
+    private fun recordTransfer(name: String, sent: Boolean, uri: Uri) {
+        if (sent) {
+            // The document picker can grant ongoing access. Some share sources only grant temporary access.
+            runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        val history = listOf(TransferRecord(name, sent, System.currentTimeMillis(), uri)) + recentTransfers
+        val updated = history.take(5)
         recentTransfers = updated
         val encoded = JSONArray().apply {
             updated.forEach { put(JSONObject().apply {
                 put("name", it.name)
                 put("sent", it.sent)
                 put("completedAt", it.completedAt)
+                it.uri?.let { uri -> put("uri", uri.toString()) }
             }) }
         }
         prefs.edit().putString(transferHistoryKey, encoded.toString()).apply()
+        history.drop(updated.size).filter { it.sent }.mapNotNull { it.uri }.distinct().forEach { oldUri ->
+            if (updated.none { it.sent && it.uri == oldUri }) {
+                runCatching { app.contentResolver.releasePersistableUriPermission(oldUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            }
+        }
     }
 }

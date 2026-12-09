@@ -29,11 +29,21 @@ public final class ContinuityServer {
         case connected(Bool, galaxyM34: Bool = false, phoneName: String? = nil)
         case paired(Bool)
         case text(String)
+        case mirrorAvailability(Bool)
+        case mirrorSharing(Bool)
+        case mirrorFrame(Data)
+        case photosAccess(supported: Bool, allowed: Bool)
+        case smsAvailable(Bool)
+        case directSMS(available: Bool, allowed: Bool)
+        case smsSendResult(String)
+        case smsStatus(String)
+        case smsSnapshot([Wire.SMS])
         case phoneState(Wire.PhoneState?)
         case dndResult(String)
         case notificationsEnabled(Bool)
         case notification(Wire.MirroredNotification)
         case clipboardReceiverReady(Bool)
+        case clipboardReceived(String, reply: (String) -> Void)
         case filesAvailable(limit: Int64?)
         case cancelAvailable(Bool)
         case fileReceived(String)
@@ -53,8 +63,24 @@ public final class ContinuityServer {
         var largeFiles = false
         var fileLimit: Int64 { largeFiles ? Wire.fileLimit : Wire.legacyFileLimit }
         var clipboardSupported = false
+        var clipboardUploadSupported = false
         var clipboardReceiverReady = false
+        var incomingClipboard: (id: String, data: Data)?
+        var outgoingClipboard: (id: String, data: Data, offset: Int)?
+        var pendingClipboard: String?
         var deviceControls = false
+        var mirrorSupported = false
+        var mirrorSharing = false
+        var photosSupported = false
+        var photosAllowed = false
+        var photoRequests: [String: (PhotoReply?) -> Void] = [:]
+        var videoPreview: PendingVideoPreview?
+        var smsSupported = false
+        var directSMS = false
+        var smsSendAllowed = false
+        var smsSend: (id: String, deadline: Date)?
+        var smsSnapshot: [Wire.SMS]?
+        var smsDeadline: Date?
         var contactsSupported = false
         var contactsAllowed = false
         var contactsSnapshot: [Wire.Contact]?
@@ -67,6 +93,24 @@ public final class ContinuityServer {
         var outgoing: OutgoingFile?
 
         init(_ connection: NWConnection) { self.connection = connection }
+    }
+
+    private final class PendingVideoPreview {
+        let id: String
+        let buffer: TemporaryVideo
+        var completion: ((TemporaryVideo?) -> Void)?
+
+        init(id: String, buffer: TemporaryVideo, completion: @escaping (TemporaryVideo?) -> Void) {
+            self.id = id
+            self.buffer = buffer
+            self.completion = completion
+        }
+
+        func finish(_ result: TemporaryVideo?) {
+            let callback = completion
+            completion = nil
+            callback?(result)
+        }
     }
 
     private final class OutgoingFile {
@@ -152,6 +196,102 @@ public final class ContinuityServer {
         }
     }
 
+    public func sendMirrorInput(_ input: String) {
+        queue.async { [weak self] in
+            guard let self, let session = self.active, session.mirrorSharing, session.outstanding < 8,
+                  (1...1024).contains(input.utf8.count) else { return }
+            self.send(Wire.Message("mirror-input", text: input), to: session)
+        }
+    }
+
+    public func stopMirror() {
+        queue.async { [weak self] in
+            guard let self, let session = self.active, session.mirrorSharing else { return }
+            self.send(Wire.Message("mirror-stop"), to: session)
+        }
+    }
+
+    public func requestPhoto(_ request: PhotoRequest) async -> PhotoReply? {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, let session = self.active, session.photosAllowed,
+                      session.photoRequests.count < 5, session.outstanding < 15,
+                      let json = try? JSONEncoder().encode(request) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                session.photoRequests[id] = { continuation.resume(returning: $0) }
+                self.send(Wire.Message("photos-request", text: id + "\n" + String(decoding: json, as: UTF8.self)), to: session)
+                self.queue.asyncAfter(deadline: .now() + 15) { [weak session] in
+                    session?.photoRequests.removeValue(forKey: id)?(nil)
+                }
+            }
+        }
+    }
+
+    public func requestVideoPreview(_ item: String) async -> TemporaryVideo? {
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return nil }
+            return await withCheckedContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self, let session = self.active, session.photosAllowed, session.fileCancel,
+                          session.videoPreview == nil, session.incoming == nil, session.outstanding < 15,
+                          let json = try? JSONEncoder().encode(PhotoRequest.video(item)),
+                          let buffer = try? TemporaryVideo() else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    session.videoPreview = PendingVideoPreview(id: id, buffer: buffer) {
+                        continuation.resume(returning: $0)
+                    }
+                    self.send(Wire.Message("photos-request", text: id + "\n" + String(decoding: json, as: UTF8.self)), to: session)
+                    self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak session] in
+                        guard let self, let session, session.videoPreview?.id == id, session.incoming?.id != id else { return }
+                        session.videoPreview?.finish(nil)
+                        session.videoPreview = nil
+                        self.send(Wire.Message("photos-cancel-video", text: id), to: session)
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self, let session = self.active, session.videoPreview?.id == id else { return }
+                session.videoPreview?.finish(nil)
+                self.send(Wire.Message("photos-cancel-video", text: id), to: session)
+            }
+        }
+    }
+
+    public func requestSMS() {
+        queue.async { [weak self] in
+            guard let self, let session = self.active, session.smsSupported, session.smsSnapshot == nil else { return }
+            session.smsSnapshot = []
+            session.smsDeadline = Date().addingTimeInterval(20)
+            self.emit(.smsStatus("Loading recent SMS…"))
+            self.send(Wire.Message("sms-request"), to: session)
+        }
+    }
+
+    public func sendSMS(address: String, body: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let session = self.active, session.directSMS, session.smsSendAllowed else {
+                self.emit(.smsSendResult("denied"))
+                return
+            }
+            guard session.smsSend == nil else { self.emit(.smsSendResult("busy")); return }
+            guard let draft = Wire.smsDraft(address: address, body: body) else {
+                self.emit(.smsSendResult("failed"))
+                return
+            }
+            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            session.smsSend = (id, Date().addingTimeInterval(55))
+            self.send(Wire.Message("sms-send", text: id + "\n" + draft), to: session)
+        }
+    }
+
     public func requestContacts() {
         queue.async { [weak self] in
             guard let self, let session = self.active, session.contactsSupported,
@@ -174,9 +314,46 @@ public final class ContinuityServer {
 
     public func sendClipboard(_ text: String) {
         queue.async { [weak self] in
-            guard let self, let session = self.active, session.clipboardReceiverReady,
-                  session.outstanding < 15 else { return }
-            self.send(Wire.Message("clipboard", text: text), to: session)
+            guard let self, let session = self.active, session.clipboardReceiverReady else { return }
+            let data = Data(text.utf8)
+            guard !data.isEmpty else { return }
+            if data.count <= Wire.textLimit, session.outgoingClipboard == nil, session.outstanding < 15 {
+                self.send(Wire.Message("clipboard", text: text), to: session)
+                return
+            }
+            if session.outgoingClipboard != nil {
+                session.pendingClipboard = text
+                return
+            }
+            guard session.outstanding < 15 else { return }
+            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            session.outgoingClipboard = (id, data, 0)
+            self.send(Wire.Message("clipboard-start", fileId: id), to: session, then: self.sendNextClipboardChunk)
+        }
+    }
+
+    private func sendNextClipboardChunk(_ session: Session) {
+        guard active === session, session.clipboardReceiverReady,
+              var current = session.outgoingClipboard else {
+            session.outgoingClipboard = nil
+            session.pendingClipboard = nil
+            return
+        }
+        if current.offset < current.data.count {
+            let end = min(current.data.count, current.offset + Wire.chunkLimit)
+            let chunk = current.data[current.offset..<end]
+            current.offset = end
+            session.outgoingClipboard = current
+            send(Wire.Message("clipboard-chunk", text: Data(chunk).base64EncodedString(), fileId: current.id),
+                 to: session, then: sendNextClipboardChunk)
+        } else {
+            session.outgoingClipboard = nil
+            let queued = session.pendingClipboard
+            session.pendingClipboard = nil
+            send(Wire.Message("clipboard-end", fileId: current.id), to: session) { [weak self] _ in
+                guard let self, let queued else { return }
+                self.sendClipboard(queued)
+            }
         }
     }
 
@@ -347,11 +524,16 @@ public final class ContinuityServer {
             guard let self, let session else { return }
             let binaryCount = session.authenticated && session.largeFiles && session.incoming != nil
                 ? Wire.binaryPayloadSize(prefix) : nil
-            guard let count = binaryCount ?? Wire.payloadSize(prefix) else { self.close(session); return }
+            let mirrorCount = session.authenticated && session.mirrorSharing && self.active === session
+                ? Wire.mirrorPayloadSize(prefix) : nil
+            guard let count = mirrorCount ?? binaryCount ?? Wire.payloadSize(prefix) else { self.close(session); return }
             self.receive(count, from: session) { [weak self, weak session] payload in
                 guard let self, let session else { return }
                 let accepted: Bool
-                if binaryCount != nil {
+                if mirrorCount != nil {
+                    self.emit(.mirrorFrame(payload))
+                    accepted = true
+                } else if binaryCount != nil {
                     accepted = self.appendFileChunk(payload, to: session)
                 } else if let message = try? Wire.decode(payload) {
                     accepted = self.handle(message, from: session)
@@ -393,7 +575,12 @@ public final class ContinuityServer {
             session.authenticated = true
             session.peerPin = pin
             session.contactsSupported = message.contacts == true
+            session.mirrorSupported = message.mirror == true
+            session.photosSupported = message.photos == true
+            session.smsSupported = message.sms == true
+            session.directSMS = session.smsSupported && message.smsDirect == true
             session.clipboardSupported = message.clipboard == true
+            session.clipboardUploadSupported = session.clipboardSupported && message.clipboardUpload == true
             session.deviceControls = message.deviceControls == true
             session.notificationsSupported = message.notifications == true
             session.files = message.files == true
@@ -407,7 +594,12 @@ public final class ContinuityServer {
                               macName: computerName.flatMap { Wire.validDeviceName($0) ? $0 : nil },
                               notifications: session.notificationsSupported ? true : nil,
                               deviceControls: session.deviceControls ? true : nil,
-                              contacts: session.contactsSupported ? true : nil), to: session)
+                              contacts: session.contactsSupported ? true : nil,
+                              sms: session.smsSupported ? true : nil,
+                              smsDirect: session.directSMS ? true : nil,
+                              photos: session.photosSupported ? true : nil,
+                              mirror: session.mirrorSupported ? true : nil,
+                              clipboardUpload: session.clipboardUploadSupported ? true : nil), to: session)
             emit(.offer(nil))
             emit(.paired(true))
             emit(.connected(true, galaxyM34: message.galaxyM34 == true, phoneName: message.phoneName))
@@ -416,6 +608,11 @@ public final class ContinuityServer {
             } else {
                 emit(.usbLink(false))
             }
+            emit(.mirrorSharing(false))
+            emit(.mirrorAvailability(session.mirrorSupported))
+            emit(.photosAccess(supported: session.photosSupported, allowed: false))
+            emit(.smsAvailable(session.smsSupported))
+            emit(.directSMS(available: session.directSMS, allowed: false))
             emit(.contactsAvailability(false))
             emit(.contactsStatus(session.contactsSupported ? "Checking for Contacts access…" : "Update Continuity on your phone to sync contacts."))
             emit(.phoneState(nil))
@@ -430,6 +627,56 @@ public final class ContinuityServer {
             send(Wire.Message("pong"), to: session)
         case "text":
             if let text = message.text { emit(.text(text)) }
+        case "mirror-status":
+            guard active === session, session.mirrorSupported else { return false }
+            session.mirrorSharing = message.text == "sharing"
+            emit(.mirrorSharing(session.mirrorSharing))
+        case "photos-access":
+            guard active === session, session.photosSupported else { return false }
+            session.photosAllowed = message.text == "allowed"
+            emit(.photosAccess(supported: true, allowed: session.photosAllowed))
+        case "photos-result":
+            guard active === session, session.photosSupported,
+                  let (id, payload) = Wire.splitSMSFrame(message.text) else { return false }
+            let reply = try? JSONDecoder().decode(PhotoReply.self, from: Data(payload.utf8))
+            if let preview = session.videoPreview, preview.id == id {
+                if reply?.status != "queued", session.incoming?.id != id {
+                    preview.finish(nil)
+                    session.videoPreview = nil
+                }
+            } else if let completion = session.photoRequests.removeValue(forKey: id) {
+                completion(reply)
+            }
+        case "sms-send-access":
+            guard active === session, session.directSMS else { return false }
+            session.smsSendAllowed = message.text == "allowed"
+            emit(.directSMS(available: true, allowed: session.smsSendAllowed))
+        case "sms-result":
+            guard active === session, session.directSMS,
+                  let (id, status) = Wire.splitSMSFrame(message.text) else { return false }
+            if session.smsSend?.id == id {
+                session.smsSend = nil
+                emit(.smsSendResult(status))
+            }
+        case "sms-item", "sms-end", "sms-error", "sms-denied":
+            guard active === session, session.smsSupported else { return false }
+            guard let count = session.smsSnapshot?.count else { return true }
+            switch message.type {
+            case "sms-item":
+                guard count < 150, let text = message.text,
+                      let row = try? JSONDecoder().decode(Wire.SMS.self, from: Data(text.utf8)), row.valid else { return false }
+                session.smsSnapshot?.append(row)
+                return true
+            case "sms-end":
+                emit(.smsSnapshot(session.smsSnapshot ?? []))
+            case "sms-denied":
+                emit(.smsSnapshot([]))
+                emit(.smsStatus("On Android, open Continuity → Device → Allow SMS access, then refresh here."))
+            default:
+                emit(.smsStatus("Couldn’t read SMS on the phone. Try refreshing."))
+            }
+            session.smsSnapshot = nil
+            session.smsDeadline = nil
         case "contacts-access", "contacts-begin", "contact", "contacts-end", "contacts-error":
             return handleContacts(message, from: session)
         case "phone-state":
@@ -451,6 +698,39 @@ public final class ContinuityServer {
                 session.clipboardReceiverReady = enabled
                 emit(.clipboardReceiverReady(enabled))
             }
+        case "clipboard":
+            guard active === session, session.clipboardUploadSupported, let text = message.text else { return false }
+            emit(.clipboardReceived(text) { [weak self, weak session] result in
+                guard let self, let session else { return }
+                self.queue.async {
+                    guard self.active === session else { return }
+                    self.send(Wire.Message("clipboard-result", text: result), to: session)
+                }
+            })
+        case "clipboard-start":
+            guard active === session, session.clipboardUploadSupported, let id = message.fileId else { return false }
+            session.incomingClipboard = (id, Data())
+        case "clipboard-chunk":
+            guard active === session, session.clipboardUploadSupported,
+                  let id = message.fileId, var current = session.incomingClipboard, current.id == id,
+                  let encoded = message.text, let bytes = Wire.chunk(encoded) else { return false }
+            current.data.append(bytes)
+            session.incomingClipboard = current
+        case "clipboard-end":
+            guard active === session, session.clipboardUploadSupported,
+                  let id = message.fileId, let current = session.incomingClipboard, current.id == id else { return false }
+            session.incomingClipboard = nil
+            guard let text = String(data: current.data, encoding: .utf8), !text.isEmpty else {
+                send(Wire.Message("clipboard-result", text: "failed"), to: session)
+                return true
+            }
+            emit(.clipboardReceived(text) { [weak self, weak session] result in
+                guard let self, let session else { return }
+                self.queue.async {
+                    guard self.active === session else { return }
+                    self.send(Wire.Message("clipboard-result", text: result), to: session)
+                }
+            })
         case "file-start", "file-chunk", "file-end", "file-result", "file-cancel":
             return handleFile(message, from: session)
         default:
@@ -501,15 +781,23 @@ public final class ContinuityServer {
         switch message.type {
         case "file-start":
             guard session.incoming == nil else { return false }
+            let preview = session.videoPreview.flatMap { $0.id == id ? $0 : nil }
+            guard (message.filePreview == true) == (preview != nil) else { return false }
             do {
-                let downloads = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
-                                                            appropriateFor: nil, create: false)
+                let directory: URL
+                if let preview {
+                    directory = preview.buffer.directory
+                } else {
+                    let downloads = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
+                                                                appropriateFor: nil, create: false)
+                    directory = downloads.appendingPathComponent("Continuity", isDirectory: true)
+                }
                 session.incoming = try IncomingFile(id: id, name: value, total: message.fileSize,
-                    limit: session.fileLimit, directory: downloads.appendingPathComponent("Continuity", isDirectory: true))
+                    limit: session.fileLimit, directory: directory)
                 session.lastReceiveUpdate = Date()
-                emit(.receiveProgress(.init(bytes: 0, total: message.fileSize)))
+                if preview == nil { emit(.receiveProgress(.init(bytes: 0, total: message.fileSize))) }
             } catch {
-                emit(.fileReceiveFailed("Could not create the download. Check access and free space."))
+                if preview == nil { emit(.fileReceiveFailed("Could not create the download. Check access and free space.")) }
                 return false
             }
         case "file-chunk":
@@ -518,17 +806,28 @@ public final class ContinuityServer {
         case "file-cancel":
             guard session.fileCancel, session.incoming?.id == id else { return false }
             session.incoming = nil
-            emit(.receiveProgress(nil))
+            if let preview = session.videoPreview, preview.id == id {
+                preview.finish(nil)
+                session.videoPreview = nil
+            } else {
+                emit(.receiveProgress(nil))
+            }
             send(Wire.Message("file-result", text: "cancelled", fileId: id), to: session)
         case "file-end":
             guard let incoming = session.incoming, incoming.id == id else { return false }
             session.incoming = nil
             let saved = try? incoming.save(digest: value)
-            emit(.receiveProgress(nil))
-            if let saved {
-                emit(.fileReceived(saved))
+            if let preview = session.videoPreview, preview.id == id {
+                if let saved { preview.buffer.use(filename: saved) }
+                preview.finish(preview.buffer.url == nil ? nil : preview.buffer)
+                session.videoPreview = nil
             } else {
-                emit(.fileReceiveFailed("Could not verify or save the download."))
+                emit(.receiveProgress(nil))
+                if let saved {
+                    emit(.fileReceived(saved))
+                } else {
+                    emit(.fileReceiveFailed("Could not verify or save the download."))
+                }
             }
             send(Wire.Message("file-result", text: saved == nil ? "failed" : "saved", fileId: id), to: session)
         case "file-result":
@@ -551,9 +850,12 @@ public final class ContinuityServer {
         do {
             try incoming.append(bytes)
         } catch {
-            emit(.fileReceiveFailed("Download stopped. Check available storage on the Mac."))
+            if session.videoPreview?.id != incoming.id {
+                emit(.fileReceiveFailed("Download stopped. Check available storage on the Mac."))
+            }
             return false
         }
+        if session.videoPreview?.id == incoming.id { return true }
         let now = Date()
         if now.timeIntervalSince(session.lastReceiveUpdate) >= 0.1 {
             session.lastReceiveUpdate = now
@@ -596,8 +898,12 @@ public final class ContinuityServer {
     private func close(_ session: Session) {
         guard sessions.removeValue(forKey: ObjectIdentifier(session)) != nil else { return }
         session.connection.cancel()
-        if session.incoming != nil { emit(.receiveProgress(nil)) }
+        for completion in session.photoRequests.values { completion(nil) }
+        session.photoRequests.removeAll()
+        if let incoming = session.incoming, session.videoPreview?.id != incoming.id { emit(.receiveProgress(nil)) }
         session.incoming = nil
+        session.videoPreview?.finish(nil)
+        session.videoPreview = nil
         if session.outgoing != nil {
             session.outgoing = nil
             emit(.fileSent("Transfer interrupted. Check Downloads on Android before retrying."))
@@ -607,6 +913,12 @@ public final class ContinuityServer {
             emit(.clipboardReceiverReady(false))
             emit(.connected(false))
             emit(.usbLink(false))
+            emit(.mirrorSharing(false))
+            emit(.mirrorAvailability(false))
+            emit(.photosAccess(supported: false, allowed: false))
+            emit(.smsAvailable(false))
+            emit(.directSMS(available: false, allowed: false))
+            if session.smsSend != nil { emit(.smsSendResult("unknown")) }
             emit(.contactsAvailability(false))
             emit(.contactsStatus("Connect your phone to check for new contacts."))
             emit(.phoneState(nil))
@@ -625,6 +937,15 @@ public final class ContinuityServer {
         sessions.values.filter {
             $0.deadline <= now || ($0.outgoing?.replyDeadline.map { $0 <= now } ?? false)
         }.forEach { close($0) }
+        if let active, let sending = active.smsSend, sending.deadline <= now {
+            active.smsSend = nil
+            emit(.smsSendResult("unknown"))
+        }
+        if let active, let deadline = active.smsDeadline, deadline <= now {
+            active.smsDeadline = nil
+            active.smsSnapshot = nil
+            emit(.smsStatus("SMS did not load. Try refreshing."))
+        }
         startListener()
     }
 

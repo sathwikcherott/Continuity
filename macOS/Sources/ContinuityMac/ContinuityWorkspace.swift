@@ -1,17 +1,23 @@
 import AppKit
+import ContinuityCore
 import SwiftUI
 
 private final class WorkspaceState: ObservableObject {
-    @Published var page: WorkspacePage = .files
+    @Published var page: WorkspacePage = .dashboard
+    @Published var hoveredPage: WorkspacePage?
     @Published var placeholder: String?
-    @Published var album: PhoneAlbum = .camera
+    @Published var alertsFeedback: String?
+    @Published var album: PhoneAlbum = .all
     @Published var selection: [Data] = []
+    @Published var photoPreview: PhotoPreviewSelection<Data>?
     @Published var multipleSelection = false
     @Published var largeThumbnails = false
+    @Published var fileDragIsTargeted = false
 
     func open(_ album: PhoneAlbum) {
         self.album = album
         selection = []
+        photoPreview = nil
     }
 
     func select(_ photo: PhonePhoto) {
@@ -25,10 +31,19 @@ private final class WorkspaceState: ObservableObject {
     }
 }
 
+private enum DroppedFileProgressLocation: String {
+    case dashboard
+    case files
+
+    var page: WorkspacePage { self == .dashboard ? .dashboard : .files }
+}
+
 private enum WorkspacePage: String, CaseIterable, Identifiable {
+    case dashboard = "Dashboard"
     case files = "Files"
     case photos = "Photos"
     case messages = "Messages"
+    case clipboard = "Clipboard"
     case contacts = "Contacts"
     case mirror = "Mirror"
     case notifications = "Notifications"
@@ -37,31 +52,41 @@ private enum WorkspacePage: String, CaseIterable, Identifiable {
     var id: Self { self }
     var icon: String {
         switch self {
-        case .files: return "folder"
+        case .dashboard: return "square.grid.2x2.fill"
+        case .files: return "folder.fill"
         case .photos: return "photo.on.rectangle.angled"
-        case .messages: return "bubble.left"
-        case .contacts: return "person.2"
+        case .messages: return "bubble.left.and.bubble.right.fill"
+        case .clipboard: return "doc.on.clipboard.fill"
+        case .contacts: return "person.2.fill"
         case .mirror: return "rectangle.on.rectangle"
-        case .notifications: return "bell"
-        case .settings: return "gearshape"
+        case .notifications: return "bell.fill"
+        case .settings: return "gearshape.fill"
         }
     }
 }
 
 struct ContinuityWorkspace: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("droppedFileProgressLocation") private var droppedFileProgressLocation: DroppedFileProgressLocation = .dashboard
     @ObservedObject var model: MacModel
     @StateObject private var state = WorkspaceState()
-    @StateObject private var phoneGallery = PhoneGallery()
+    @ObservedObject var phoneGallery: PhoneGallery
     @StateObject private var usbPhone = USBPhoneStatus()
+    @StateObject private var mirror = USBMirrorSession()
+    @StateObject private var wirelessMirrorWindow = WirelessMirrorWindowController()
     @StateObject private var phoneFiles = PhoneFilesPresentation()
 
-    private let accent = Color(red: 0.49, green: 0.70, blue: 1)
-    private let filledAccent = Color(red: 0.13, green: 0.34, blue: 0.77)
-    private let rail = Color(red: 0.105, green: 0.128, blue: 0.170)
-    private let workspace = Color(red: 0.071, green: 0.086, blue: 0.116)
-    private let surface = Color(red: 0.139, green: 0.169, blue: 0.218)
-    private let selectedSurface = Color(red: 0.155, green: 0.226, blue: 0.333)
-    private var photos: [PhonePhoto] { phoneGallery.photos }
+    private var photos: [PhonePhoto] { phoneGallery.photos(in: state.album) }
+    private var usesWirelessGallery: Bool { model.connected && phoneGallery.device == nil }
+    private var galleryTotal: Int { phoneGallery.total(in: state.album) }
+
+    private struct GalleryConnection: Equatable {
+        let paired: Bool
+        let hasScanned: Bool
+        let device: USBPhoneStorage.Device?
+    }
+
     private var selectedPhoto: PhonePhoto? { photos.first { $0.id == state.selection.last } }
     private var wirelessDndAvailable: Bool {
         model.phoneState?.dndAllowed == true && model.phoneState?.dndEnabled != nil
@@ -81,104 +106,273 @@ struct ContinuityWorkspace: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar.frame(width: 212)
-            Divider()
-            VStack(alignment: .leading, spacing: 16) {
+            sidebar
+                .frame(width: 252)
+                .background(GoogleTheme.rail(for: colorScheme))
+            Rectangle()
+                .fill(GoogleTheme.outlineVariant(for: colorScheme).opacity(0.45))
+                .frame(width: 1)
+            VStack(alignment: .leading, spacing: 18) {
                 header
                 pageContent
                 if let placeholder = state.placeholder {
-                    Label(placeholder, systemImage: "info.circle")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(rail, in: RoundedRectangle(cornerRadius: 8))
+                    HStack(spacing: 10) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(GoogleTheme.primary(for: colorScheme))
+                        Text(placeholder)
+                            .font(.subheadline)
+                            .foregroundStyle(GoogleTheme.onSurface(for: colorScheme))
+                        Spacer()
+                        Button {
+                            state.placeholder = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss notice")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        GoogleTheme.surfaceTonal(for: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
                 }
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(workspace)
+            .background(GoogleTheme.canvas(for: colorScheme))
         }
-        .tint(accent)
-        .preferredColorScheme(.dark)
+        .contentShape(Rectangle())
+        .overlay {
+            let showDropPrompt = state.fileDragIsTargeted && model.canChooseFile
+            ZStack {
+                if showDropPrompt {
+                    WindowFileDropPrompt()
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: showDropPrompt)
+            .allowsHitTesting(false)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            state.fileDragIsTargeted = false
+            guard urls.count == 1, let url = urls.first, model.sendDroppedFile(url) else { return false }
+            state.page = droppedFileProgressLocation.page
+            state.placeholder = nil
+            return true
+        } isTargeted: { isTargeted in
+            state.fileDragIsTargeted = isTargeted
+        }
+        .tint(GoogleTheme.primary(for: colorScheme))
+        .onAppear {
+            openNotificationsIfRequested()
+            wirelessMirrorWindow.update(sharing: model.screenMirror.sharing, screen: model.screenMirror, server: model.server)
+        }
+        .onChange(of: model.shouldOpenNotifications) { _ in openNotificationsIfRequested() }
+        .onChange(of: model.screenMirror.sharing) { sharing in
+            wirelessMirrorWindow.update(sharing: sharing, screen: model.screenMirror, server: model.server)
+        }
         .task { await usbPhone.watch() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshDesktopAlerts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            mirror.stop()
+            wirelessMirrorWindow.closeWithoutStopping()
+        }
+        .onChange(of: model.wirelessPhotoAccess) { access in
+            if access != .allowed { phoneGallery.phonePreviews.reset() }
+        }
+        .task(id: GalleryConnection(paired: model.paired, hasScanned: usbPhone.hasScanned, device: usbPhone.device)) {
+            guard usbPhone.hasScanned || !model.paired else { return }
+            phoneGallery.updateDevice(usbPhone.device, paired: model.paired, album: state.album)
+        }
+        .task(id: state.alertsFeedback) {
+            guard state.alertsFeedback != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { state.alertsFeedback = nil }
+        }
         .sheet(isPresented: $phoneFiles.isPresented) {
             PhoneFilesView { phoneFiles.isPresented = false }
         }
     }
 
+    private func openNotificationsIfRequested() {
+        guard model.consumeNotificationOpenRequest() else { return }
+        state.page = .notifications
+        state.placeholder = nil
+    }
+
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: "laptopcomputer.and.iphone")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(filledAccent, in: RoundedRectangle(cornerRadius: 9))
-                    .accessibilityHidden(true)
-                Text("Continuity").font(.title3.bold())
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(GoogleTheme.primary(for: colorScheme))
+                    Image(systemName: "laptopcomputer.and.iphone")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(GoogleTheme.onPrimary(for: colorScheme))
+                }
+                .frame(width: 34, height: 34)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Continuity")
+                        .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    Text("Local companion")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
             }
-            VStack(alignment: .leading, spacing: 7) {
-                Label(model.phoneName ?? (model.paired ? "Android phone" : "No paired phone"), systemImage: "iphone")
-                    .font(.headline)
-                    .lineLimit(1)
-                Label(model.connected ? (model.usbLink ? "USB connected" : "LAN connected") : model.paired ? "Waiting to reconnect" : "Disconnected",
-                      systemImage: model.connected ? "circle.fill" : "circle")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(model.connected ? Color(red: 0.46, green: 0.84, blue: 0.65) : .secondary)
-                    .help(model.status)
-                batteryLabel
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(surface, in: RoundedRectangle(cornerRadius: 11))
+            .padding(.horizontal, 4)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Quick controls").font(.caption.bold()).foregroundStyle(.secondary)
-                HStack(spacing: 7) {
-                    Toggle(isOn: Binding(get: { model.clipboardEnabled }, set: model.setClipboardEnabled)) {
-                        Label("Clipboard sharing", systemImage: "doc.on.clipboard")
+                HStack(spacing: 8) {
+                    GoogleIconBadge(systemImage: "iphone", tone: model.connected ? .primary : .neutral, size: 30, iconSize: 13, circular: true)
+                    Text(model.phoneName ?? (model.paired ? "Android phone" : "No paired phone"))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                GoogleStatusPill(
+                    text: model.connected ? (model.usbLink ? "USB connected" : "LAN connected") : model.paired ? "Waiting to reconnect" : "Disconnected",
+                    tone: model.connected ? .connected : (model.paired ? .warning : .neutral)
+                )
+                .help(model.status)
+                batteryLabel
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .googleCard(cornerRadius: 16)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quick controls")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                    .padding(.horizontal, 4)
+
+                HStack(spacing: 8) {
+                    quickToggleTile(
+                        title: "Clipboard sharing",
+                        icon: "doc.on.clipboard.fill",
+                        active: model.clipboardEnabled,
+                        help: "Clipboard sharing"
+                    ) {
+                        model.setClipboardEnabled(!model.clipboardEnabled)
                     }
-                    .toggleStyle(.button)
-                    .labelStyle(.iconOnly)
-                    .help("Clipboard sharing")
-                    Button {
+
+                    quickToggleTile(
+                        title: "Phone alerts",
+                        icon: model.showsPhoneAlerts ? "bell.fill" : "bell.slash.fill",
+                        active: model.showsPhoneAlerts,
+                        accessibilityValue: model.showsPhoneAlerts ? "On" : "Off",
+                        help: model.showsPhoneAlerts ? "Turn off phone alerts on this Mac" : "Turn on phone alerts on this Mac"
+                    ) {
+                        let enabled = !model.showsPhoneAlerts
+                        model.setShowsPhoneAlerts(enabled)
+                        state.alertsFeedback = enabled ? "Phone alerts on" : "Phone alerts off"
+                    }
+
+                    quickToggleTile(
+                        title: "Phone Do Not Disturb",
+                        icon: dndEnabled == true ? "moon.fill" : "moon",
+                        active: dndEnabled == true,
+                        disabled: !canToggleDnd,
+                        accessibilityValue: dndEnabled.map { $0 ? "On" : "Off" } ?? "Unavailable",
+                        help: dndHelp
+                    ) {
                         if wirelessDndAvailable { model.toggleWirelessDnd() } else { usbPhone.toggle() }
-                    } label: {
-                        Label("Phone Do Not Disturb", systemImage: dndEnabled == true ? "moon.fill" : "moon")
-                            .foregroundStyle(dndEnabled == true ? accent : .primary)
                     }
-                    .labelStyle(.iconOnly)
-                    .disabled(!canToggleDnd)
-                    .accessibilityValue(dndEnabled.map { $0 ? "On" : "Off" } ?? "Unavailable")
-                    .help(dndHelp)
-                    Button { showPlaceholder("Remote camera") } label: {
-                        Label("Remote camera", systemImage: "camera")
+
+                    quickToggleTile(
+                        title: "Remote camera",
+                        icon: "camera.fill",
+                        active: false,
+                        help: "Remote camera · Preview only"
+                    ) {
+                        showPlaceholder("Remote camera")
                     }
-                    .labelStyle(.iconOnly)
-                    .help("Remote camera · Preview only")
+                }
+
+                if let feedback = state.alertsFeedback {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        .padding(.horizontal, 4)
                 }
                 if let message = model.dndMessage ?? usbPhone.message {
-                    Text(message).font(.caption).foregroundStyle(.secondary)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        .padding(.horizontal, 4)
                 } else if model.phoneState?.dndAllowed == false && usbPhone.enabled == nil {
                     Text("Allow DND access in Continuity on your phone.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        .padding(.horizontal, 4)
                 }
             }
 
             Divider()
-            VStack(spacing: 4) {
-                ForEach(WorkspacePage.allCases.filter { $0 != .settings }) { page in
-                    navigationButton(page)
+                .opacity(0.6)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 4) {
+                    ForEach(WorkspacePage.allCases.filter { $0 != .settings }) { page in
+                        navigationButton(page)
+                    }
                 }
             }
-            Spacer(minLength: 8)
+
+            Divider()
+                .opacity(0.6)
+
             navigationButton(.settings)
         }
-        .padding(16)
+        .padding(14)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(rail)
+    }
+
+    private func quickToggleTile(
+        title: String,
+        icon: String,
+        active: Bool,
+        disabled: Bool = false,
+        accessibilityValue: String? = nil,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(disabled
+                                 ? GoogleTheme.onSurfaceVariant(for: colorScheme).opacity(0.4)
+                                 : active
+                                 ? GoogleTheme.onPrimaryContainer(for: colorScheme)
+                                 : GoogleTheme.onSurfaceVariant(for: colorScheme))
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    active
+                        ? GoogleTheme.primaryContainer(for: colorScheme)
+                        : GoogleTheme.surface(for: colorScheme),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            active ? Color.clear : GoogleTheme.outlineVariant(for: colorScheme).opacity(0.6),
+                            lineWidth: 1
+                        )
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibilityValue ?? (active ? "On" : "Off"))
     }
 
     private var batteryLabel: some View {
@@ -214,89 +408,177 @@ struct ContinuityWorkspace: View {
         }
         return Label(text, systemImage: symbol)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
             .help(wirelessBattery != nil ? "Live battery reported over Wi-Fi"
                   : battery != nil ? "Live battery reported over USB" : "Connect your phone to see its battery")
     }
 
     private func navigationButton(_ page: WorkspacePage) -> some View {
         let current = state.page == page
+        let hovered = state.hoveredPage == page
+        let badgeCount = page == .notifications ? model.phoneAlerts.count : 0
+
         return Button {
             state.page = page
             state.placeholder = nil
         } label: {
-            HStack {
-                Label(page.rawValue, systemImage: page.icon)
-                    .font(.subheadline.weight(current ? .semibold : .medium))
-                Spacer()
-                if page == .mirror {
-                    Text("Demo").font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 11) {
+                Image(systemName: page.icon)
+                    .font(.system(size: 15, weight: current ? .semibold : .medium))
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+                Text(page.rawValue)
+                    .font(.system(size: 14, weight: current ? .semibold : .medium))
+                Spacer(minLength: 4)
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            current
+                                ? GoogleTheme.primary(for: colorScheme)
+                                : GoogleTheme.surfaceHighest(for: colorScheme),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(
+                            current
+                                ? GoogleTheme.onPrimary(for: colorScheme)
+                                : GoogleTheme.onSurface(for: colorScheme)
+                        )
                 }
             }
-            .foregroundStyle(current ? accent : .primary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(current ? selectedSurface : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
+            .foregroundStyle(current
+                             ? GoogleTheme.onPrimaryContainer(for: colorScheme)
+                             : GoogleTheme.onSurface(for: colorScheme).opacity(0.88))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background(
+                current
+                    ? GoogleTheme.primaryContainer(for: colorScheme)
+                    : hovered
+                    ? GoogleTheme.surfaceHighest(for: colorScheme).opacity(0.5)
+                    : Color.clear,
+                in: Capsule()
+            )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .onHover { isHovering in
+            state.hoveredPage = isHovering ? page : (state.hoveredPage == page ? nil : state.hoveredPage)
+        }
         .accessibilityAddTraits(current ? [.isSelected] : [])
     }
 
     private var header: some View {
-        HStack(spacing: 13) {
-            Image(systemName: state.page.icon)
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(accent)
-                .frame(width: 44, height: 44)
-                .background(selectedSurface, in: RoundedRectangle(cornerRadius: 10))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(state.page.rawValue).font(.title2.bold())
-                if state.page == .photos {
-                    Text("\(phoneGallery.total) photos · USB")
+        HStack(spacing: 14) {
+            GoogleIconBadge(systemImage: state.page.icon, tone: .primary, size: 42, iconSize: 18, circular: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(state.page.rawValue)
+                    .font(.system(size: 21, weight: .semibold, design: .rounded))
+                    .accessibilityAddTraits(.isHeader)
+                if let subtitle = headerSubtitle {
+                    Text(subtitle)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 }
             }
             Spacer()
             if state.page == .photos {
-                Button("Smaller thumbnails", systemImage: "minus.magnifyingglass") {
-                    state.largeThumbnails = false
+                HStack(spacing: 8) {
+                    HStack(spacing: 2) {
+                        Button("Smaller thumbnails", systemImage: "minus.magnifyingglass") {
+                            state.largeThumbnails = false
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .frame(width: 30, height: 28)
+                        .disabled(!state.largeThumbnails)
+                        .help("Smaller thumbnails")
+
+                        Divider().frame(height: 16)
+
+                        Button("Larger thumbnails", systemImage: "plus.magnifyingglass") {
+                            state.largeThumbnails = true
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .frame(width: 30, height: 28)
+                        .disabled(state.largeThumbnails)
+                        .help("Larger thumbnails")
+                    }
+                    .padding(.horizontal, 4)
+                    .background(GoogleTheme.surfaceTonal(for: colorScheme), in: Capsule())
+
+                    if !usesWirelessGallery {
+                        Button("Reload", systemImage: "arrow.clockwise") {
+                            phoneGallery.refresh(state.album)
+                        }
+                        .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                        .disabled(phoneGallery.busy || phoneGallery.device == nil)
+                        .help("Reload phone photos")
+                    }
                 }
-                .disabled(!state.largeThumbnails)
-                .help("Smaller thumbnails")
-                Button("Larger thumbnails", systemImage: "plus.magnifyingglass") {
-                    state.largeThumbnails = true
-                }
-                .disabled(state.largeThumbnails)
-                .help("Larger thumbnails")
-                Button("Reload gallery", systemImage: "arrow.clockwise") {
-                    state.open(state.album)
-                    phoneGallery.refresh(state.album)
-                }
-                .disabled(phoneGallery.busy)
-                .help("Reload phone photos")
             }
         }
-        .labelStyle(.iconOnly)
-        .padding(14)
-        .background(surface, in: RoundedRectangle(cornerRadius: 13))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .googleCard(cornerRadius: 18)
+    }
+
+    private var headerSubtitle: String? {
+        switch state.page {
+        case .dashboard:
+            return model.connected ? "Everything synced across your devices" : "Ready on your local network"
+        case .files:
+            return "Send files or browse USB storage"
+        case .messages:
+            return "SMS from your Android phone"
+        case .photos:
+            return usesWirelessGallery ? "Wireless gallery"
+                : phoneGallery.device == nil && phoneGallery.hasLoaded(state.album)
+                ? "\(galleryTotal) items · Cached" : "\(galleryTotal) items · USB"
+        case .clipboard:
+            return "Private plain-text sync"
+        case .contacts:
+            return "Saved locally per paired device"
+        case .mirror:
+            return "Wireless display or USB scrcpy"
+        case .notifications:
+            return "Mirrored Android alerts"
+        case .settings:
+            return "Device pairing, transfers, and fallback"
+        }
     }
 
     @ViewBuilder
     private var pageContent: some View {
         switch state.page {
+        case .dashboard:
+            dashboard
         case .photos:
-            gallery.onAppear {
-                state.selection = []
-                phoneGallery.refresh(state.album)
+            if usesWirelessGallery {
+                WirelessPhotoGallery(model: model, largeThumbnails: state.largeThumbnails)
+            } else {
+                gallery
+                    .onAppear { phoneGallery.loadIfNeeded(state.album) }
+                    .onChange(of: photos.map(\.id)) { ids in
+                        let available = Set(ids)
+                        state.selection.removeAll { !available.contains($0) }
+                    }
             }
         case .files:
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Button("Browse Phone Files", systemImage: "folder") { phoneFiles.isPresented = true }
-                        .buttonStyle(.borderedProminent)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Button("Browse Phone Files", systemImage: "folder") { phoneFiles.isPresented = true }
+                            .buttonStyle(GooglePillButtonStyle(role: .tonal))
+                        Button("Downloads", systemImage: "arrow.down.to.line") {
+                            NSWorkspace.shared.open(URL.downloadsDirectory)
+                        }
+                        .buttonStyle(GooglePillButtonStyle(role: .outlined))
+                    }
+                    workspaceDropZone
                     if model.paired {
                         TransferCard(model: model)
                         ActivityCard(model: model)
@@ -304,68 +586,287 @@ struct ContinuityWorkspace: View {
                         PairingDashboard(model: model)
                     }
                 }
+                .padding(.bottom, 8)
             }
         case .messages:
-            ChatView(model: model)
+            PhoneSMSView(model: model)
         case .notifications:
             PhoneNotificationsCard(
-                connected: model.connected, enabled: model.notificationsEnabled, alerts: model.phoneAlerts,
+                showsPhoneAlerts: model.showsPhoneAlerts, desktopPermission: model.desktopAlertPermission,
+                connected: model.connected,
+                enabled: model.notificationsEnabled, alerts: model.phoneAlerts,
                 canUndoDismissal: model.alertToRestore != nil, dismiss: model.dismissNotification,
                 undoDismissal: model.undoNotificationDismissal, copy: model.copyNotificationText
             )
         case .settings:
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     if model.paired { DeviceCard(model: model) }
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            GoogleIconBadge(systemImage: "arrow.left.arrow.right", tone: .primary, size: 36, iconSize: 15, circular: true)
+                            Text("File transfers").font(.headline)
+                        }
+                        Picker("After dropping a file", selection: $droppedFileProgressLocation) {
+                            Text("Show Dashboard progress").tag(DroppedFileProgressLocation.dashboard)
+                            Text("Open Files").tag(DroppedFileProgressLocation.files)
+                        }
+                        .pickerStyle(.inline)
+                    }
+                    .padding(22)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .googleCard()
                     ClipboardCard(model: model)
                     FallbackCard(route: model.manualRoute)
                 }
+                .padding(.bottom, 8)
             }
+        case .clipboard:
+            ClipboardCard(model: model)
         case .contacts:
             PhoneContactsView(model: model)
         case .mirror:
-            placeholderPage("Phone screen", action: "Start Mirroring", icon: "iphone")
+            USBMirrorView(
+                session: mirror,
+                device: usbPhone.device,
+                model: model,
+                bringWirelessWindowToFront: { wirelessMirrorWindow.bringToFront() }
+            )
         }
     }
 
-    private func placeholderPage(_ title: String, action: String, icon: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: icon).font(.system(size: 29)).foregroundStyle(accent)
-            Text(title).font(.headline)
-            Button(action) { showPlaceholder(title) }.buttonStyle(.borderedProminent)
-            Text("Preview only").font(.caption).foregroundStyle(.secondary)
+    private var dashboard: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) {
+                        dashboardDeviceSummary
+                        Spacer(minLength: 12)
+                        HStack(spacing: 8) {
+                            screenShareButton
+                            connectionDetailsButton
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        dashboardDeviceSummary
+                        HStack(spacing: 8) {
+                            screenShareButton
+                            connectionDetailsButton
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .googleCard(cornerRadius: 22)
+
+                if !model.paired { PairingDashboard(model: model) }
+
+                workspaceDropZone
+
+                if droppedFileProgressLocation == .dashboard, model.sendingFile, model.sendingDroppedFile {
+                    DashboardTransferProgress(model: model)
+                }
+
+                Text("Quick access")
+                    .font(.headline)
+                    .padding(.top, 2)
+                    .accessibilityAddTraits(.isHeader)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                    dashboardLink(
+                        .mirror,
+                        title: "Screen Share",
+                        subtitle: (mirror.active || model.screenMirror.sharing) ? "Session active" : "Mirror phone screen",
+                        tone: (mirror.active || model.screenMirror.sharing) ? .connected : .primary
+                    )
+                    dashboardLink(
+                        .photos,
+                        subtitle: "Phone gallery",
+                        tone: .primary
+                    )
+                    dashboardLink(
+                        .notifications,
+                        subtitle: model.phoneAlerts.isEmpty ? "Phone alerts" : "\(model.phoneAlerts.count) active alert\(model.phoneAlerts.count == 1 ? "" : "s")",
+                        tone: .primary
+                    )
+                    dashboardLink(
+                        .clipboard,
+                        subtitle: model.clipboardEnabled ? "Sync enabled" : "Sync paused",
+                        tone: .connected
+                    )
+                    dashboardLink(
+                        .messages,
+                        subtitle: "SMS conversations",
+                        tone: .primary
+                    )
+                    dashboardLink(
+                        .files,
+                        title: "Transfers",
+                        subtitle: "Progress and recent files",
+                        tone: .warning
+                    )
+                }
+            }
+            .padding(.bottom, 8)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var dashboardDeviceSummary: some View {
+        HStack(spacing: 14) {
+            GoogleIconBadge(systemImage: "iphone", tone: model.connected ? .primary : .neutral, size: 54, iconSize: 24, circular: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.phoneName ?? (model.paired ? "Paired phone" : "No paired phone"))
+                    .font(.title3.weight(.semibold))
+                HStack(spacing: 8) {
+                    GoogleStatusPill(
+                        text: model.connected ? (model.usbLink ? "Connected over USB" : "Connected over local network")
+                            : model.paired ? "Waiting for your phone" : "Ready to pair",
+                        tone: model.connected ? .connected : (model.paired ? .warning : .neutral)
+                    )
+                    if model.paired || model.connected { batteryLabel }
+                }
+            }
+        }
+    }
+
+    private var screenShareButton: some View {
+        Button("Share screen", systemImage: "rectangle.on.rectangle") {
+            state.page = .mirror
+            state.placeholder = nil
+        }
+        .buttonStyle(GooglePillButtonStyle(role: .filled))
+    }
+
+    private var connectionDetailsButton: some View {
+        Button("Connection details", systemImage: "slider.horizontal.3") {
+            state.page = model.paired ? .settings : .files
+        }
+        .buttonStyle(GooglePillButtonStyle(role: .tonal))
+    }
+
+    private var workspaceDropZone: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                fileTransferLabel
+                Spacer(minLength: 12)
+                chooseFileButton
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                fileTransferLabel
+                chooseFileButton
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            GoogleTheme.secondaryContainer(for: colorScheme).opacity(model.canChooseFile ? 0.55 : 0.25),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(
+                    GoogleTheme.primary(for: colorScheme).opacity(model.canChooseFile ? 0.45 : 0.2),
+                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 5])
+                )
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var fileTransferLabel: some View {
+        HStack(spacing: 14) {
+            GoogleIconBadge(
+                systemImage: "tray.and.arrow.up.fill",
+                tone: model.canChooseFile ? .primary : .neutral,
+                size: 42,
+                iconSize: 18,
+                circular: true
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Send a file")
+                    .font(.headline)
+                Text(model.canChooseFile ? "Drop a file anywhere in this window" : "Connect your phone to send a file")
+                    .font(.subheadline)
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+            }
+        }
+    }
+
+    private var chooseFileButton: some View {
+        Button("Choose File", action: model.chooseFile)
+            .buttonStyle(GooglePillButtonStyle(role: .filled))
+            .disabled(!model.canChooseFile)
+    }
+
+    private func dashboardLink(_ page: WorkspacePage, title: String? = nil, subtitle: String, tone: GoogleTone) -> some View {
+        Button {
+            state.page = page
+        } label: {
+            HStack(spacing: 12) {
+                GoogleIconBadge(systemImage: page.icon, tone: tone, size: 38, iconSize: 16, circular: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title ?? page.rawValue)
+                        .font(.headline)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .googleCard(cornerRadius: 18)
+        }
+        .buttonStyle(.plain)
     }
 
     private var gallery: some View {
         VStack(alignment: .leading, spacing: 12) {
             details
-            HStack(spacing: 12) {
-                Picker("Album", selection: Binding(get: { state.album }, set: { album in
-                    state.open(album)
-                    phoneGallery.refresh(album)
-                })) {
-                    ForEach(PhoneAlbum.allCases) { album in Text(album.rawValue).tag(album) }
+            HStack(spacing: 8) {
+                ForEach(PhoneAlbum.allCases) { album in
+                    GoogleFilterChip(title: album.rawValue, selected: state.album == album) {
+                        state.open(album)
+                        phoneGallery.loadIfNeeded(album)
+                    }
+                    .disabled(phoneGallery.busy)
                 }
-                .fixedSize()
-                .disabled(phoneGallery.busy)
-                Toggle("Multi-select", isOn: $state.multipleSelection).toggleStyle(.button)
+
+                GoogleFilterChip(
+                    title: "Multi-select",
+                    selected: state.multipleSelection,
+                    icon: "checkmark.circle"
+                ) {
+                    state.multipleSelection.toggle()
+                }
+
                 Spacer()
                 if !state.selection.isEmpty {
-                    Text("\(state.selection.count) selected").font(.caption).foregroundStyle(.secondary)
-                    Button("Clear") { state.selection = [] }.buttonStyle(.link)
+                    GoogleStatusPill(text: "\(state.selection.count) selected", showDot: false, tone: .primary)
+                    Button("Clear") { state.selection = [] }
+                        .buttonStyle(GooglePillButtonStyle(role: .outlined, compact: true))
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 10) {
                     if photos.isEmpty && !phoneGallery.busy && phoneGallery.message == nil {
-                        Text("No photos in this album.").foregroundStyle(.secondary)
+                        if phoneGallery.hasLoaded(state.album) {
+                            Text("No items in this album.")
+                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                .padding(.vertical, 24)
+                        } else if phoneGallery.device == nil {
+                            Text("Connect your paired phone over USB to load photos.")
+                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                .padding(.vertical, 24)
+                        }
                     }
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: state.largeThumbnails ? 142 : 100), spacing: 9)],
+                        columns: [GridItem(.adaptive(minimum: state.largeThumbnails ? 148 : 104), spacing: 10)],
                         alignment: .leading,
-                        spacing: 9
+                        spacing: 10
                     ) {
                         ForEach(photos, content: photoTile)
                     }
@@ -376,81 +877,84 @@ struct ContinuityWorkspace: View {
                     ProgressView().controlSize(.small)
                     Text(activity)
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
             } else if let message = phoneGallery.message {
-                Text(message).foregroundStyle(.secondary)
+                Text(message).foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
             }
-            HStack {
+            HStack(spacing: 10) {
                 Spacer()
-                if photos.count < phoneGallery.total {
-                    Button("Load more", systemImage: "photo.stack", action: phoneGallery.loadMore)
-                        .disabled(phoneGallery.busy)
+                Button("Preview", systemImage: "eye") {
+                    if let selectedPhoto {
+                        state.photoPreview = PhotoPreviewSelection(id: selectedPhoto.id)
+                    }
                 }
+                .buttonStyle(GooglePillButtonStyle(role: .outlined))
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(selectedPhoto == nil)
+
                 Button("Copy to Mac…", systemImage: "square.and.arrow.down") {
                     phoneGallery.chooseDestination(photos.filter { state.selection.contains($0.id) })
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(state.selection.isEmpty || phoneGallery.busy)
+                .buttonStyle(GooglePillButtonStyle(role: .filled))
+                .disabled(!photos.contains { state.selection.contains($0.id) } || phoneGallery.busy || phoneGallery.device == nil)
             }
         }
+        .sheet(item: $state.photoPreview) { selected in
+            GalleryPhotoPreview(items: photos, selected: selected.id, name: { $0.name }, isVideo: { $0.isVideo },
+                                thumbnail: { photo in
+                if let id = photo.media.phonePreviewID,
+                   let image = phoneGallery.phonePreviews.cachedPreview(for: id) { return image }
+                return photo.thumbnailImage
+            },
+                                loadVideo: { await $0.videoPreview(on: phoneGallery.device) }) { photo in
+                let server = model.usbLink && model.wirelessPhotoAccess == .allowed ? model.server : nil
+                if photo.isVideo, let id = photo.media.phonePreviewID, let server {
+                    return await phoneGallery.phonePreviews.preview(for: id, using: server)
+                }
+                return await photo.fullPreview(on: phoneGallery.device, using: server)
+            }
+        }
+        .onChange(of: phoneGallery.device) { _ in state.photoPreview = nil }
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Preview details").font(.headline)
+                Text("Preview details").font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(state.album.rawValue).font(.caption).foregroundStyle(.secondary)
+                GoogleStatusPill(text: state.album.rawValue, showDot: false, tone: .neutral)
             }
             if let photo = selectedPhoto {
-                HStack(spacing: 18) {
-                    detail("Photo", photo.name)
-                    detail("Modified", photo.fileInfo?.modified.formatted(date: .abbreviated, time: .shortened) ?? "—")
-                    detail("File size", photo.fileInfo.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—")
-                    detail("Format", photo.fileType?.preferredMIMEType ?? "—")
-                }
+                GalleryPhotoMetadata(photo: photo)
             } else {
-                Text("Select a thumbnail to see its details.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Select a thumbnail to see its details.")
+                    .font(.subheadline)
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
             }
         }
-        .padding(13)
-        .background(surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(accent.opacity(0.16)) }
-    }
-
-    private func detail(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.weight(.medium)).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .googleCard(cornerRadius: 16)
     }
 
     private func photoTile(_ photo: PhonePhoto) -> some View {
         let selected = state.selection.contains(photo.id)
-        return Button { state.select(photo) } label: {
-            Rectangle()
-                .fill(rail)
-                .aspectRatio(1, contentMode: .fit)
+        let server = model.usbLink && model.wirelessPhotoAccess == .allowed ? model.server : nil
+        return Button {
+            state.select(photo)
+            photo.loadPreview(on: phoneGallery.device, includeThumbnail: false)
+        } label: {
+            GalleryThumbnail(photo: photo, device: phoneGallery.device, background: GoogleTheme.surfaceTonal(for: colorScheme),
+                             server: server, cache: phoneGallery.phonePreviews)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay {
-                    if let thumbnail = photo.thumbnail {
-                        GeometryReader { geometry in
-                            Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
-                                .frame(width: geometry.size.width, height: geometry.size.height)
-                                .clipped()
-                        }
-                    } else {
-                        Image(systemName: "photo").foregroundStyle(.secondary)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? accent : .clear, lineWidth: 2)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(selected ? GoogleTheme.primary(for: colorScheme) : .clear, lineWidth: 2.5)
                 }
                 .overlay(alignment: .topLeading) {
                     if selected {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.white, filledAccent)
+                            .font(.system(size: 18))
+                            .foregroundStyle(.white, GoogleTheme.primary(for: colorScheme))
                             .padding(6)
                     }
                 }
@@ -458,10 +962,161 @@ struct ContinuityWorkspace: View {
         .buttonStyle(.plain)
         .accessibilityLabel(photo.name)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            state.photoPreview = PhotoPreviewSelection(id: photo.id)
+        })
         .help(photo.name)
     }
 
     private func showPlaceholder(_ title: String) {
         state.placeholder = "\(title) is a preview control."
+    }
+}
+
+private struct DashboardTransferProgress: View {
+    @ObservedObject var model: MacModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Sending file", systemImage: "arrow.up.circle.fill")
+                    .font(.headline)
+                Spacer()
+                if model.canCancelFile {
+                    Button("Cancel transfer", role: .destructive, action: model.cancelFile)
+                        .buttonStyle(GooglePillButtonStyle(role: .destructiveTonal, compact: true))
+                }
+            }
+            if let filename = model.outgoingFilename {
+                Text(verbatim: filename)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+            }
+            if let progress = model.sendProgress {
+                TransferProgressView(label: "Sending file", progress: progress)
+            } else {
+                ProgressView("Preparing transfer…")
+                    .controlSize(.small)
+            }
+        }
+        .padding(18)
+        .googleCard(prominent: true, cornerRadius: 18)
+    }
+}
+
+private struct WindowFileDropPrompt: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.black.opacity(0.42))
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(GoogleTheme.primary(for: colorScheme), style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                .padding(14)
+            VStack(spacing: 12) {
+                GoogleIconBadge(systemImage: "tray.and.arrow.up.fill", tone: .primary, size: 54, iconSize: 22, circular: true)
+                Text("Drop a file to send")
+                    .font(.title3.weight(.semibold))
+            }
+            .padding(.horizontal, 32)
+            .padding(.vertical, 24)
+            .googleCard(prominent: true, cornerRadius: 22)
+        }
+    }
+}
+
+private struct GalleryThumbnail: View {
+    @ObservedObject var photo: PhonePhoto
+    let device: USBPhoneStorage.Device?
+    let background: Color
+    let server: ContinuityServer?
+    let cache: PhonePreviewCache
+    @StateObject private var phonePreview = WirelessPhotoPreview()
+
+    private struct Source: Equatable {
+        let device: USBPhoneStorage.Device?
+        let phoneID: String?
+    }
+
+    private var source: Source {
+        Source(device: device, phoneID: server == nil || device == nil ? nil : photo.media.phonePreviewID)
+    }
+
+    var body: some View {
+        let usbThumbnail = photo.thumbnail
+        let remoteThumbnail = source.phoneID == nil ? nil : phonePreview.image
+        Rectangle()
+            .fill(background)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let image = remoteThumbnail {
+                    GeometryReader { geometry in
+                        Image(decorative: image, scale: 1)
+                            .resizable().scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                    }
+                } else if let thumbnail = usbThumbnail {
+                    GeometryReader { geometry in
+                        Image(nsImage: thumbnail).resizable().scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                    }
+                } else {
+                    Image(systemName: photo.isVideo ? "play.rectangle" : "photo")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if photo.isVideo, remoteThumbnail != nil || usbThumbnail != nil {
+                    Image(systemName: "play.fill")
+                        .font(.caption)
+                        .padding(6)
+                        .background(.regularMaterial, in: Circle())
+                        .padding(6)
+                }
+            }
+            .task(id: source) {
+                phonePreview.image = nil
+                if let id = source.phoneID {
+                    let image = await cache.preview(for: id, using: server)
+                    guard !Task.isCancelled else { return }
+                    phonePreview.image = image
+                    if image != nil { return }
+                }
+                photo.loadPreview(on: device)
+            }
+            .onDisappear {
+                photo.cancelPreview()
+                phonePreview.image = nil
+            }
+    }
+}
+
+private struct GalleryPhotoMetadata: View {
+    @ObservedObject var photo: PhonePhoto
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 18) {
+            detail(photo.isVideo ? "Video" : "Photo", photo.name)
+            detail("Modified", photo.fileInfo?.modified.formatted(date: .abbreviated, time: .shortened) ?? "—")
+            detail("File size", photo.fileInfo.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—")
+            detail("Format", photo.fileType?.preferredMIMEType ?? "—")
+        }
+    }
+
+    private func detail(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+            Text(value)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

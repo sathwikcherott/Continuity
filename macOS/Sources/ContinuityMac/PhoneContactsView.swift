@@ -43,6 +43,12 @@ final class USBContactsBridge {
     deinit { timer?.cancel() }
 }
 
+private extension Wire.Contact {
+    var hasName: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var hasDetails: Bool { hasName || !phones.isEmpty || !emails.isEmpty }
+    var displayName: String { hasName ? name : phones.first ?? emails.first ?? "" }
+}
+
 struct ContactStore: Sendable {
     let directory: URL
 
@@ -52,6 +58,10 @@ struct ContactStore: Sendable {
     }
 
     func load(pin: String) throws -> [Wire.Contact] {
+        try read(pin: pin).filter(\.hasDetails)
+    }
+
+    private func read(pin: String) throws -> [Wire.Contact] {
         let url = try fileURL(pin)
         do {
             return try JSONDecoder().decode([Wire.Contact].self, from: Data(contentsOf: url))
@@ -60,14 +70,33 @@ struct ContactStore: Sendable {
         }
     }
 
-    func merge(_ incoming: [Wire.Contact], pin: String) throws -> (contacts: [Wire.Contact], added: Int) {
-        let saved = try load(pin: pin)
-        var known = Set(saved.map(\.id))
-        let additions = incoming.filter { known.insert($0.id).inserted }
-        guard !additions.isEmpty else { return (saved, 0) }
-
-        let all = (saved + additions).sorted {
-            let order = $0.name.localizedStandardCompare($1.name)
+    func merge(_ incoming: [Wire.Contact], pin: String) throws -> (contacts: [Wire.Contact], added: Int, named: Int) {
+        let saved = try read(pin: pin)
+        var all = saved
+        var positions: [String: Int] = [:]
+        for (index, contact) in saved.enumerated() { positions[contact.id] = index }
+        var added = 0
+        var named = 0
+        for contact in incoming where contact.hasDetails {
+            if let index = positions[contact.id] {
+                let original = all[index]
+                guard !original.hasName, contact.hasName else { continue }
+                all[index] = Wire.Contact(
+                    id: original.id, name: contact.name,
+                    phones: original.phones.isEmpty ? contact.phones : original.phones,
+                    emails: original.emails.isEmpty ? contact.emails : original.emails
+                )
+                named += 1
+            } else {
+                positions[contact.id] = all.count
+                all.append(contact)
+                added += 1
+            }
+        }
+        guard added > 0 || named > 0 else { return (saved.filter(\.hasDetails), 0, 0) }
+        all.sort {
+            if $0.hasName != $1.hasName { return $0.hasName }
+            let order = $0.displayName.localizedStandardCompare($1.displayName)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
         let file = try fileURL(pin)
@@ -75,7 +104,7 @@ struct ContactStore: Sendable {
                                                 attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(all).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        return (all, additions.count)
+        return (all.filter(\.hasDetails), added, named)
     }
 
     private func fileURL(_ pin: String) throws -> URL {
@@ -93,6 +122,7 @@ private final class ContactSearch: ObservableObject {
 struct PhoneContactsView: View {
     @ObservedObject var model: MacModel
     @StateObject private var search = ContactSearch()
+    @Environment(\.colorScheme) private var colorScheme
 
     private var results: [Wire.Contact] {
         let query = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,42 +134,87 @@ struct PhoneContactsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                TextField("Search contacts", text: $search.query)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Search contacts")
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        .accessibilityHidden(true)
+                    TextField("Search contacts", text: $search.query)
+                        .textFieldStyle(.plain)
+                        .accessibilityLabel("Search contacts")
+                    if !search.query.isEmpty {
+                        Button {
+                            search.query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(GoogleTheme.surface(for: colorScheme), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(GoogleTheme.outlineVariant(for: colorScheme), lineWidth: 1)
+                }
+
                 Button("Sync now", systemImage: "arrow.clockwise", action: model.syncContacts)
+                    .buttonStyle(GooglePillButtonStyle(role: .tonal))
                     .disabled(!model.contactsAvailable)
             }
-            HStack(alignment: .top) {
-                Text(model.contactsStatus).fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .center) {
+                Text(model.contactsStatus)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 Spacer()
-                Text("\(model.contacts.count) saved on this Mac")
+                GoogleStatusPill(text: "\(model.contacts.count) saved", showDot: false, tone: .neutral)
             }
             .font(.subheadline)
-            .foregroundStyle(.secondary)
 
             if results.isEmpty {
-                Text(model.contacts.isEmpty ? "No contacts saved yet." : "No matching contacts.")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    GoogleIconBadge(systemImage: "person.2.fill", tone: .neutral, size: 46, iconSize: 20, circular: true)
+                    Text(model.contacts.isEmpty ? "No contacts saved yet." : "No matching contacts.")
+                        .font(.headline)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .googleCard()
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(results) { contact in
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(contact.name.isEmpty ? "Unnamed contact" : contact.name)
-                                    .font(.headline)
-                                ForEach(contact.phones, id: \.self) { phone in Text(phone) }
-                                ForEach(contact.emails, id: \.self) { email in Text(email) }
+                        ForEach(Array(results.enumerated()), id: \.element.id) { index, contact in
+                            if index > 0 {
+                                Divider().opacity(0.55)
                             }
-                            .textSelection(.enabled)
+                            HStack(alignment: .top, spacing: 14) {
+                                GoogleMonogramAvatar(name: contact.displayName, size: 38)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(contact.displayName)
+                                        .font(.headline)
+                                    ForEach(contact.phones.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { phone in
+                                        Label(phone, systemImage: "phone")
+                                            .font(.subheadline)
+                                            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                    }
+                                    ForEach(contact.emails.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { email in
+                                        Label(email, systemImage: "envelope")
+                                            .font(.subheadline)
+                                            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                    }
+                                }
+                                .textSelection(.enabled)
+                            }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 12)
-                            Divider()
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 13)
                         }
                     }
                 }
+                .googleCard()
             }
         }
     }

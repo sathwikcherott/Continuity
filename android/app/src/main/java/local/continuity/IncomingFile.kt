@@ -2,6 +2,7 @@ package local.continuity
 
 import android.content.ContentResolver
 import android.content.ContentValues
+import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
@@ -14,7 +15,7 @@ import java.util.Locale
 
 internal class IncomingFile(
     val id: String, val name: String, val total: Long?, private val limit: Long,
-    private val destination: Destination
+    private val destination: Destination, val uri: Uri? = null
 ) : Closeable {
     class Destination(val output: OutputStream, val publish: () -> Unit, val discard: () -> Unit)
 
@@ -54,6 +55,10 @@ internal class IncomingFile(
 
     companion object {
         private const val storageHeadroom = 1024L * 1024L
+        val downloadsPath get() = "${Environment.DIRECTORY_DOWNLOADS}/Continuity/"
+
+        fun mimeType(name: String): String? = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
 
         internal fun hasAvailableSpace(total: Long?, available: Long): Boolean =
             total == null || (available >= storageHeadroom && total <= available - storageHeadroom)
@@ -67,12 +72,11 @@ internal class IncomingFile(
                 throw IOException("Could not check available storage", it)
             }
             if (!hasAvailableSpace(total, available)) throw IOException("Not enough free storage")
-            val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-            val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+            val type = mimeType(name) ?: "application/octet-stream"
             val pending = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
                 put(MediaStore.Downloads.MIME_TYPE, type)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Continuity/")
+                put(MediaStore.Downloads.RELATIVE_PATH, downloadsPath)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, pending)
@@ -84,7 +88,7 @@ internal class IncomingFile(
                 return IncomingFile(id, name, total, limit, Destination(output, publish = {
                     val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     if (resolver.update(uri, ready, null, null) != 1) throw IOException("Could not publish download")
-                }, discard = discard))
+                }, discard = discard), uri)
             } catch (error: Exception) {
                 discard()
                 throw error

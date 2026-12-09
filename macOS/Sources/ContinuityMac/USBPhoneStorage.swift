@@ -1,5 +1,31 @@
 import Foundation
 
+final class USBPreviewCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func track(_ process: Process) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.process = process
+        if cancelled && process.isRunning { process.terminate() }
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        if let process, process.isRunning { process.terminate() }
+    }
+}
+
 struct USBPhoneStorage: Sendable {
     struct BatteryStatus: Equatable, Sendable {
         let percentage: Int
@@ -39,9 +65,17 @@ struct USBPhoneStorage: Sendable {
         var id: Data { Data(name.utf8) }
     }
 
-    struct Device: Sendable {
+    struct Device: Equatable, Sendable {
         let serial: String
         let transportID: UInt64
+    }
+
+    struct MediaItem: Sendable {
+        let path: [String]
+        var volume: String? = nil
+        var isVideo = false
+        var phonePreviewID: String? = nil
+        var id: Data { Data(([volume ?? ""] + path).joined(separator: "/").utf8) }
     }
 
     struct FileInfo: Sendable {
@@ -51,7 +85,7 @@ struct USBPhoneStorage: Sendable {
 
     enum Failure: LocalizedError {
         case missingPlatformTools, noPhone, multiplePhones, phoneUnavailable, unreadableFolder
-        case unreadableFile, incompleteCopy, copyFailed, doNotDisturbUnavailable
+        case unreadableFile, incompleteCopy, copyFailed, doNotDisturbUnavailable, mediaIndexUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -60,6 +94,7 @@ struct USBPhoneStorage: Sendable {
             case .multiplePhones: return "Connect just one Android device by USB, then click Refresh."
             case .phoneUnavailable: return "Unlock your phone, authorize USB debugging on it if prompted, then click Refresh."
             case .unreadableFolder: return "Couldn’t read this folder. Check the USB connection or go back to shared storage."
+            case .mediaIndexUnavailable: return "Couldn’t read Android’s gallery index. Unlock your phone and try refreshing."
             case .unreadableFile: return "Couldn’t read this file. Check the USB connection and refresh the folder."
             case .incompleteCopy: return "The copy was incomplete. Check the USB cable and available Mac storage, then try again."
             case .copyFailed: return "Couldn’t save the copy. Check that the destination is writable and has enough space."
@@ -68,7 +103,7 @@ struct USBPhoneStorage: Sendable {
         }
     }
 
-    private let adb: URL
+    let adb: URL
 
     init() throws {
         let fileManager = FileManager.default
@@ -90,15 +125,24 @@ struct USBPhoneStorage: Sendable {
     }
 
     func discover() throws -> Device {
-        let listing = String(decoding: try run(["devices", "-l"], failure: .phoneUnavailable), as: UTF8.self)
-        let usbDevices = listing.split(whereSeparator: \.isNewline)
-            .map { $0.split(whereSeparator: \.isWhitespace) }
+        let usbDevices = try deviceRows()
             .filter { $0.count >= 2 && $0.dropFirst(2).contains { $0.hasPrefix("usb:") } }
         guard let fields = usbDevices.first else { throw Failure.noPhone }
         guard usbDevices.count == 1 else { throw Failure.multiplePhones }
-        guard fields[1] == "device",
+        guard let device = Self.connectedDevice(fields) else { throw Failure.phoneUnavailable }
+        return device
+    }
+
+    private func deviceRows() throws -> [[Substring]] {
+        let listing = String(decoding: try run(["devices", "-l"], failure: .phoneUnavailable), as: UTF8.self)
+        return listing.split(whereSeparator: \.isNewline).map { $0.split(whereSeparator: \.isWhitespace) }
+    }
+
+    private static func connectedDevice(_ fields: [Substring]) -> Device? {
+        guard fields.count >= 2,
+              fields[1] == "device",
               let transport = fields.first(where: { $0.hasPrefix("transport_id:") }),
-              let id = UInt64(transport.dropFirst("transport_id:".count)) else { throw Failure.phoneUnavailable }
+              let id = UInt64(transport.dropFirst("transport_id:".count)) else { return nil }
         return Device(serial: String(fields[0]), transportID: id)
     }
 
@@ -145,9 +189,79 @@ struct USBPhoneStorage: Sendable {
         }
     }
 
-    func copy(_ components: [String], on device: Device, to directory: URL) throws -> URL {
+    func mediaIndex(on device: Device) throws -> [MediaItem] {
+        let script = """
+        root=$(realpath /sdcard) && [ -n "$root" ] || exit 1
+        printf '%s\\n' "$root"
+        content query --uri content://media/external/file --projection _id:volume_name:_data:media_type \\
+            --where 'media_type IN (1,3) AND is_pending=0 AND is_trashed=0' \\
+            --sort 'datetaken DESC, date_modified DESC, _id DESC'
+        """
+        let data = try shell(script, on: device, failure: .mediaIndexUnavailable)
+        return try Self.parseMediaIndex(String(decoding: data, as: UTF8.self))
+    }
+
+    static func parseMediaIndex(_ response: String) throws -> [MediaItem] {
+        let lines = response.split(separator: "\n")
+        guard let rawRoot = lines.first, rawRoot.hasPrefix("/storage/") else { throw Failure.mediaIndexUnavailable }
+        let primaryPrefix = rawRoot + "/"
+        let records = lines.dropFirst()
+        if records.count == 1 && records.first == "No result found." { return [] }
+
+        var seen = Set<Data>()
+        var items: [MediaItem] = []
+        var validResponse = false
+        for line in records {
+            guard line.hasPrefix("Row: "), let field = line.range(of: " _data="),
+                  let end = line.range(of: ", media_type=", options: .backwards),
+                  field.upperBound <= end.lowerBound else { continue }
+            let type = line[end.upperBound...]
+            guard type == "1" || type == "3" else { continue }
+            validResponse = true
+            let absolute = line[field.upperBound..<end.lowerBound]
+            let volume: String?
+            let relative: Substring
+            if absolute.hasPrefix(primaryPrefix) {
+                volume = nil
+                relative = absolute.dropFirst(primaryPrefix.count)
+            } else if absolute.hasPrefix("/storage/"),
+                      let slash = absolute.dropFirst("/storage/".count).firstIndex(of: "/") {
+                let name = absolute.dropFirst("/storage/".count)[..<slash]
+                guard validMediaVolume(String(name)) else { continue }
+                volume = String(name)
+                relative = absolute[absolute.index(after: slash)...]
+            } else {
+                continue
+            }
+            let path = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard !path.isEmpty, path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." &&
+                !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }) else { continue }
+            let metadata = line[..<field.lowerBound].split(separator: ",")
+            var phonePreviewID: String?
+            if metadata.count == 2,
+               let idField = metadata[0].range(of: " _id="),
+               let id = Int64(metadata[0][idField.upperBound...]), id > 0,
+               metadata[1].hasPrefix(" volume_name=") {
+                let mediaVolume = metadata[1].dropFirst(" volume_name=".count)
+                if mediaVolume == "external_primary" || validMediaVolume(String(mediaVolume)) {
+                    phonePreviewID = "\(mediaVolume):\(id):\(type == "3" ? "v" : "i")"
+                }
+            }
+            let item = MediaItem(path: path, volume: volume, isVideo: type == "3", phonePreviewID: phonePreviewID)
+            if seen.insert(item.id).inserted { items.append(item) }
+        }
+        guard validResponse else { throw Failure.mediaIndexUnavailable }
+        return items
+    }
+
+    private static func validMediaVolume(_ volume: String) -> Bool {
+        volume.range(of: "^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$", options: .regularExpression) != nil
+    }
+
+    func copy(_ components: [String], on device: Device, to directory: URL, volume: String? = nil,
+              cancellation: USBPreviewCancellation? = nil) throws -> URL {
         guard let filename = components.last else { throw Failure.unreadableFile }
-        let expectedSize = try fileInfo(components, on: device).size
+        let expectedSize = try fileInfo(components, on: device, volume: volume).size
 
         let manager = FileManager.default
         let staging = directory.appendingPathComponent(".continuity-\(UUID().uuidString)", isDirectory: true)
@@ -166,9 +280,9 @@ struct USBPhoneStorage: Sendable {
             let output = try FileHandle(forWritingTo: partial)
             defer { try? output.close() }
             let script = """
-            \(resolve(components)) && [ -f "$target" ] && cat -- "$target"
+            \(resolve(components, volume: volume)) && [ -f "$target" ] && cat -- "$target"
             """
-            _ = try shell(script, on: device, failure: .incompleteCopy, output: output)
+            _ = try shell(script, on: device, failure: .incompleteCopy, output: output, cancellation: cancellation)
             try output.synchronize()
         } catch {
             throw Failure.incompleteCopy
@@ -195,9 +309,9 @@ struct USBPhoneStorage: Sendable {
         return destination
     }
 
-    func fileInfo(_ components: [String], on device: Device) throws -> FileInfo {
+    func fileInfo(_ components: [String], on device: Device, volume: String? = nil) throws -> FileInfo {
         let probe = """
-        \(resolve(components)) && [ -f "$target" ] && [ -r "$target" ] && stat -c '%s %Y' -- "$target"
+        \(resolve(components, volume: volume)) && [ -f "$target" ] && [ -r "$target" ] && stat -c '%s %Y' -- "$target"
         """
         let response = try shell(probe, on: device, failure: .unreadableFile)
         let fields = String(decoding: response, as: UTF8.self).split(whereSeparator: \.isWhitespace)
@@ -207,15 +321,30 @@ struct USBPhoneStorage: Sendable {
         return FileInfo(size: size, modified: Date(timeIntervalSince1970: Double(seconds)))
     }
 
-    func previewData(_ components: [String], on device: Device, size: Int64) throws -> Data {
+    func previewData(_ components: [String], on device: Device, size: Int64, volume: String? = nil,
+                     cancellation: USBPreviewCancellation? = nil) throws -> Data {
         let limit: Int64 = 24 * 1024 * 1024
         guard size <= limit else { return Data() }
         let script = """
-        \(resolve(components)) && [ -f "$target" ] && head -c \(size + 1) -- "$target"
+        \(resolve(components, volume: volume)) && [ -f "$target" ] && head -c \(size + 1) -- "$target"
         """
-        let data = try shell(script, on: device, failure: .unreadableFile)
+        let data = try shell(script, on: device, failure: .unreadableFile, cancellation: cancellation)
         guard Int64(data.count) == size else { throw Failure.incompleteCopy }
         return data
+    }
+
+    func previewRange(_ components: [String], on device: Device, volume: String?, offset: Int64, count: Int) throws -> Data {
+        // Use block-based reads for Android versions without dd's byte-offset flags.
+        let blockSize: Int64 = 65_536
+        let start = Int(offset % blockSize)
+        let blocks = (start + count + Int(blockSize) - 1) / Int(blockSize)
+        let script = """
+        \(resolve(components, volume: volume)) && [ -f "$target" ] &&
+        dd if="$target" bs=\(blockSize) skip=\(offset / blockSize) count=\(blocks) 2>/dev/null
+        """
+        let data = try shell(script, on: device, failure: .unreadableFile)
+        guard data.count >= start + count else { throw Failure.incompleteCopy }
+        return Data(data[start ..< start + count])
     }
 
     func batteryStatus(on device: Device) throws -> BatteryStatus? {
@@ -235,12 +364,42 @@ struct USBPhoneStorage: Sendable {
         _ = try shell("cmd notification set_dnd \(mode)", on: device, failure: .doNotDisturbUnavailable)
     }
 
+    func sendMirrorKey(_ key: Int, on device: Device, cancellation: USBPreviewCancellation) throws {
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        _ = try shell("input keyevent \(key)", on: device, failure: .phoneUnavailable, cancellation: cancellation)
+    }
+
+    func saveMirrorScreenshot(on device: Device, cancellation: USBPreviewCancellation) throws -> URL {
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let png = try run(["-t", String(device.transportID), "exec-out", "screencap", "-p"],
+                          failure: .phoneUnavailable, cancellation: cancellation)
+        guard png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+              png.suffix(8).elementsEqual([73, 69, 78, 68, 174, 66, 96, 130]) else {
+            throw Failure.incompleteCopy
+        }
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        let folder = URL.downloadsDirectory.appendingPathComponent("Continuity", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let date = Date.now.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash)
+            .time(includingFractionalSeconds: true).timeSeparator(.omitted))
+        let file = folder.appendingPathComponent("Phone Screenshot \(date).png")
+        try png.write(to: file, options: .atomic)
+        return file
+    }
+
     // Keep the path under shared storage and reject symlinks in its components.
-    private func resolve(_ components: [String]) -> String {
+    private func resolve(_ components: [String], volume: String? = nil) -> String {
+        let rootSetup: String
+        if let volume {
+            guard Self.validMediaVolume(volume) else { return "false" }
+            rootSetup = "root='/storage/\(volume)' && [ \"$(realpath \"$root\")\" = \"$root\" ]"
+        } else {
+            rootSetup = "root=$(realpath /sdcard)"
+        }
         let suffix = components.isEmpty ? "" : "/" + components.joined(separator: "/")
         let quoted = "'" + suffix.replacingOccurrences(of: "'", with: "'\\''") + "'"
         return """
-        root=$(realpath /sdcard) &&
+        \(rootSetup) &&
         [ -n "$root" ] &&
         path="$root"\(quoted) &&
         target=$(realpath -- "$path" && printf .) &&
@@ -249,11 +408,14 @@ struct USBPhoneStorage: Sendable {
         """
     }
 
-    private func shell(_ script: String, on device: Device, failure: Failure, output: FileHandle? = nil) throws -> Data {
-        try run(["-t", String(device.transportID), "shell", "-T", "-n", script], failure: failure, output: output)
+    private func shell(_ script: String, on device: Device, failure: Failure, output: FileHandle? = nil,
+                       cancellation: USBPreviewCancellation? = nil) throws -> Data {
+        try run(["-t", String(device.transportID), "shell", "-T", "-n", script], failure: failure,
+                output: output, cancellation: cancellation)
     }
 
-    private func run(_ arguments: [String], failure: Failure, output: FileHandle? = nil) throws -> Data {
+    private func run(_ arguments: [String], failure: Failure, output: FileHandle? = nil,
+                     cancellation: USBPreviewCancellation? = nil) throws -> Data {
         let process = Process()
         process.executableURL = adb
         process.arguments = ["-H", "localhost", "-P", "5037"] + arguments
@@ -267,6 +429,7 @@ struct USBPhoneStorage: Sendable {
         }
         do {
             try process.run()
+            cancellation?.track(process)
             let data = output == nil ? try pipe.fileHandleForReading.readToEnd() ?? Data() : Data()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { throw failure }

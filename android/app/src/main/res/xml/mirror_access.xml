@@ -1,0 +1,4 @@
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/mirror_access_description"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true" />

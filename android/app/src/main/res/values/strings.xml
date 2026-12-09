@@ -1,0 +1,4 @@
+<resources>
+    <string name="clipboard_tile_label">Clipboard</string>
+    <string name="copy_to_mac">Copy to Mac</string>
+</resources>

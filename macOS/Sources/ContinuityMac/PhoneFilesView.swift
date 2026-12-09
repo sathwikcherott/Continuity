@@ -101,59 +101,78 @@ private final class PhoneFilesModel: ObservableObject {
 struct PhoneFilesView: View {
     @StateObject private var model = PhoneFilesModel()
     let close: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Phone Files").font(.title2.bold())
+            HStack(spacing: 12) {
+                GoogleIconBadge(systemImage: "folder.fill", tone: .primary, size: 40, iconSize: 18, circular: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Phone Files").font(.title3.weight(.semibold))
                     Text("Browse shared storage and copy files over USB.")
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 }
                 Spacer()
                 Button("Done", action: close)
+                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
                     .keyboardShortcut(.cancelAction)
                     .disabled(model.busy)
             }
-            Divider()
+
             HStack(spacing: 10) {
                 Button(action: model.goBack) {
                     Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                        .background(GoogleTheme.surfaceTonal(for: colorScheme), in: Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Back to parent folder")
                 .disabled(model.busy || model.folder?.path.isEmpty != false)
-                Text((["Shared storage"] + (model.folder?.path ?? [])).joined(separator: " / "))
-                    .font(.headline)
+
+                Text((["Shared storage"] + (model.folder?.path ?? [])).joined(separator: "  ›  "))
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.head)
                 Spacer()
                 Button("Refresh", systemImage: "arrow.clockwise", action: model.refresh)
+                    .buttonStyle(GooglePillButtonStyle(role: .outlined, compact: true))
                     .disabled(model.busy)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .googleCard(tonal: true, cornerRadius: 14)
+
             folderContents
+
             if let activity = model.activity {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(activity).lineLimit(1)
                 }
+                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
             } else if let error = model.error {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.secondary)
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(GoogleTheme.foreground(.error, for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             } else if let saved = model.savedFile {
                 HStack {
-                    Label("Copied \(saved.lastPathComponent)", systemImage: "checkmark.circle")
+                    Label("Copied \(saved.lastPathComponent)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(GoogleTheme.foreground(.connected, for: colorScheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([saved])
                     }
+                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
                 }
             }
         }
-        .padding(20)
-        .frame(minWidth: 600, minHeight: 430)
+        .padding(22)
+        .frame(minWidth: 620, minHeight: 450)
+        .background(GoogleTheme.canvas(for: colorScheme))
         .interactiveDismissDisabled(model.busy)
         .onAppear(perform: model.refresh)
     }
@@ -161,35 +180,51 @@ struct PhoneFilesView: View {
     @ViewBuilder
     private var folderContents: some View {
         if let folder = model.folder, !folder.entries.isEmpty {
-            List(folder.entries) { entry in
-                if entry.isDirectory {
-                    Button { model.open(entry) } label: {
-                        HStack {
-                            Label(entry.name, systemImage: "folder")
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(folder.entries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { Divider().opacity(0.5) }
+                        if entry.isDirectory {
+                            Button { model.open(entry) } label: {
+                                HStack(spacing: 12) {
+                                    GoogleIconBadge(systemImage: "folder.fill", tone: .primary, size: 32, iconSize: 14, circular: false)
+                                    Text(entry.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            HStack(spacing: 12) {
+                                GoogleIconBadge(systemImage: "doc.fill", tone: .neutral, size: 32, iconSize: 14, circular: false)
+                                Text(entry.name)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Button("Copy to Mac…") { model.chooseDestination(for: entry) }
+                                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                                    .accessibilityLabel("Copy \(entry.name) to Mac")
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    HStack {
-                        Label(entry.name, systemImage: "doc")
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Button("Copy to Mac…") { model.chooseDestination(for: entry) }
-                            .buttonStyle(.bordered)
-                            .accessibilityLabel("Copy \(entry.name) to Mac")
                     }
                 }
             }
+            .googleCard(cornerRadius: 16)
             .disabled(model.busy)
         } else {
             Text(model.folder != nil ? "This folder is empty." : model.activity == nil ? "No USB folder open." : "")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .googleCard(cornerRadius: 16)
         }
     }
 }

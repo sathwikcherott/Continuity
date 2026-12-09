@@ -1,0 +1,43 @@
+--- a/app/src/screen.h
++++ b/app/src/screen.h
+@@ -69,6 +69,7 @@
+     } req;
+ 
+     SDL_Window *window;
++    void *continuity_chrome;
+     SDL_Renderer *renderer;
+ #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
+     SDL_GLContext gl_context;
+--- a/app/src/screen.c
++++ b/app/src/screen.c
+@@ -1,4 +1,5 @@
+ #include "screen.h"
++#include "Chrome.h"
+ 
+ #include <assert.h>
+ #include <string.h>
+@@ -707,6 +708,8 @@
+ 
+     sc_input_manager_init(&screen->im, &im_params);
+ 
++    screen->continuity_chrome = NULL;
++
+     // Initialize even if not used for simplicity
+     sc_mouse_capture_init(&screen->mc, screen->window, params->shortcut_mods);
+ 
+@@ -807,6 +810,7 @@
+ 
+     screen->window_shown = true;
+     sc_sdl_show_window(screen->window);
++    screen->continuity_chrome = continuity_chrome_create(screen->window);
+     sc_screen_update_content_rect(screen);
+ }
+ 
+@@ -849,6 +853,7 @@
+ #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
+     SDL_GL_DestroyContext(screen->gl_context);
+ #endif
++    continuity_chrome_destroy(screen->continuity_chrome);
+     SDL_DestroyRenderer(screen->renderer);
+     SDL_DestroyWindow(screen->window);
+     sc_fps_counter_destroy(&screen->fps_counter);

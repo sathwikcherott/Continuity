@@ -68,6 +68,17 @@ class WireTest {
         assertFalse(IncomingFile.hasAvailableSpace(6, 1024L * 1024L + 5))
     }
 
+    @Test fun acceptsChunkedClipboardFrames() {
+        val id = "0123456789abcdef0123456789abcdef"
+        val start = Wire.Message("clipboard-start", fileId = id)
+        val chunkBytes = "Long clipboard payload ".repeat(400).toByteArray(Charsets.UTF_8).copyOf(Wire.chunkLimit)
+        val chunk = Wire.Message("clipboard-chunk", fileId = id, text = java.util.Base64.getEncoder().encodeToString(chunkBytes))
+        val end = Wire.Message("clipboard-end", fileId = id)
+        assertEquals(start, roundTrip(start))
+        assertEquals(chunk, roundTrip(chunk))
+        assertEquals(end, roundTrip(end))
+    }
+
     private fun readPayload(bytes: ByteArray): Wire.Message {
         val framed = ByteArrayOutputStream().also {
             DataOutputStream(it).apply { writeInt(bytes.size); write(bytes) }

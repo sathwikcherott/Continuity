@@ -4,16 +4,30 @@ import SwiftUI
 
 @main
 struct ContinuityApp: App {
-    @StateObject private var model = MacModel()
+    @StateObject private var model: MacModel
+    @StateObject private var phoneGallery = PhoneGallery()
+
+    init() {
+        // Register the notification delegate before macOS finishes launching the app.
+        let model = MacModel()
+        _model = StateObject(wrappedValue: model)
+    }
 
     var body: some Scene {
         WindowGroup("Continuity") {
-            ContinuityWorkspace(model: model)
+            ContinuityWorkspace(model: model, phoneGallery: phoneGallery)
                 .frame(minWidth: 920, minHeight: 620)
         }
         .defaultSize(width: 1160, height: 760)
         .defaultPosition(.center)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .pasteboard) {
+                Button("Send Clipboard to Phone", action: model.sendCurrentClipboard)
+                    .keyboardShortcut("c", modifiers: [.command, .option])
+                    .disabled(!model.canSendClipboard)
+            }
+        }
     }
 }
 
@@ -27,6 +41,7 @@ struct ChatMessage: Codable, Identifiable {
     let outgoing: Bool
     var time = Date()
     var attachment: Attachment?
+    var smsThread: Int64?
 }
 
 struct RecentTransfer: Codable, Identifiable {
@@ -60,6 +75,15 @@ final class MacModel: ObservableObject {
     @Published private(set) var connectedGalaxyM34 = false
     @Published private(set) var phoneName: String?
     @Published private(set) var usbLink = false
+    @Published private(set) var wirelessPhotoAccess = WirelessPhotoAccess.unavailable
+    @Published private(set) var smsAvailable = false
+    @Published private(set) var directSMSAvailable = false
+    @Published private(set) var directSMSAllowed = false
+    @Published private(set) var smsSending = false
+    @Published private(set) var smsSendStatus: String?
+    @Published private(set) var smsMessages: [Wire.SMS] = []
+    @Published private(set) var smsStatus = "Connect your phone to view SMS."
+    private var smsPeerPin: String?
     @Published private(set) var contacts: [Wire.Contact] = []
     @Published private(set) var contactsAvailable = false
     @Published private(set) var contactsStatus = "Connect your phone to check for new contacts."
@@ -71,6 +95,11 @@ final class MacModel: ObservableObject {
         DispatchQueue.main.async { self?.server?.requestContacts() }
     }
     @Published private(set) var notificationsEnabled = false
+    @Published private(set) var desktopAlertPermission = DesktopPhoneNotifications.Permission.unknown
+    @Published private(set) var shouldOpenNotifications = false
+    private let desktopNotifications = DesktopPhoneNotifications()
+    @Published private(set) var showsPhoneAlerts =
+        UserDefaults.standard.object(forKey: "showsPhoneAlertsV1") as? Bool ?? true
     @Published private(set) var phoneState: Wire.PhoneState?
     @Published private(set) var pendingDnd: Bool?
     @Published private(set) var dndMessage: String?
@@ -102,9 +131,10 @@ final class MacModel: ObservableObject {
     }()
     @Published private var choosingFile = false
     private var pairingRevision = 0
-    private var outgoingFilename: String?
+    private(set) var outgoingFilename: String?
     var canChooseFile: Bool { connected && filesAvailable && !sendingFile && !choosingFile }
     @Published private(set) var sendingFile = false
+    private(set) var sendingDroppedFile = false
     @Published private(set) var activeAttachmentID: UUID?
     @Published private(set) var fileStatus: String?
     @Published private(set) var receivedFile: String?
@@ -115,9 +145,18 @@ final class MacModel: ObservableObject {
     @Published private(set) var sendProgress: ContinuityServer.TransferProgress?
     @Published private(set) var receiveProgress: ContinuityServer.TransferProgress?
     var canCancelFile: Bool { sendingFile && cancelAvailable && !cancelling && sendProgress?.finishing != true }
+    let screenMirror = WirelessScreenMirror()
     var server: ContinuityServer?
 
     init() {
+        desktopNotifications.onPermissionChanged = { [weak self] permission in
+            guard self?.desktopAlertPermission != permission else { return }
+            self?.desktopAlertPermission = permission
+        }
+        desktopNotifications.onOpen = { [weak self] in
+            self?.shouldOpenNotifications = true
+            NSWorkspace.shared.open(Bundle.main.bundleURL)
+        }
         selectContactPeer(UserDefaults.standard.string(forKey: "trustedAndroidPinV1"))
         do {
             server = ContinuityServer(identity: try MacIdentity.load()) { [weak self] event in
@@ -137,6 +176,47 @@ final class MacModel: ObservableObject {
         case .listenerPort(let port):
             usbBridgePort = port
             contactsBridge.configure(port: paired ? port : nil)
+        case .mirrorAvailability(let available):
+            screenMirror.available = available
+        case .mirrorSharing(let sharing):
+            screenMirror.sharing = sharing
+            if !sharing { screenMirror.image = nil }
+        case .mirrorFrame(let bytes):
+            screenMirror.receive(bytes)
+        case .photosAccess(let supported, let allowed):
+            wirelessPhotoAccess = allowed ? .allowed : supported ? .denied : .unavailable
+        case .smsAvailable(let value):
+            smsAvailable = value
+            if value {
+                smsStatus = "Loading recent SMS…"
+                refreshSMS()
+            } else if connected {
+                smsStatus = "Update Continuity on your phone to load SMS."
+            } else {
+                smsStatus = smsMessages.isEmpty ? "Connect your phone to view SMS."
+                    : "Showing the last loaded SMS. Waiting for your phone to reconnect."
+            }
+        case .directSMS(let available, let allowed):
+            directSMSAvailable = available
+            directSMSAllowed = allowed
+        case .smsSendResult(let result):
+            smsSending = false
+            switch result {
+            case "sent":
+                smsSendStatus = "SMS sent."
+                refreshSMS()
+            case "denied": smsSendStatus = "On Android, open Continuity → Device → Allow sending SMS from Mac."
+            case "no-sim": smsSendStatus = "Choose a default SMS SIM in your phone’s settings."
+            case "busy": smsSendStatus = "The phone is still sending another SMS."
+            case "partial", "unknown":
+                smsSendStatus = "The phone couldn’t confirm the full send. Check Messages on your phone before retrying."
+            default: smsSendStatus = "The phone could not send the SMS. Check its cellular service."
+            }
+        case .smsStatus(let value): smsStatus = value
+        case .smsSnapshot(let value):
+            var seen = Set<Int64>()
+            smsMessages = value.filter { seen.insert($0.id).inserted }
+            smsStatus = smsMessages.isEmpty ? "No recent SMS." : "Showing recent SMS from your phone."
         case .usbLink(let value): usbLink = value
         case .contactsAvailability(let available): contactsAvailable = available
         case .contactsStatus(let value): contactsStatus = value
@@ -150,7 +230,10 @@ final class MacModel: ObservableObject {
                     case .success(let result):
                         self.contacts = result.contacts
                         if self.connected && self.contactsAvailable {
-                            self.contactsStatus = result.added == 0 ? "No new contacts." : "Added \(result.added) new contacts."
+                            var updates: [String] = []
+                            if result.added > 0 { updates.append("New contacts: \(result.added).") }
+                            if result.named > 0 { updates.append("Names recovered: \(result.named).") }
+                            self.contactsStatus = updates.isEmpty ? "Contacts are up to date." : updates.joined(separator: " ")
                         }
                     case .failure:
                         self.contactsStatus = "Couldn’t save contacts on this Mac. Try syncing again."
@@ -162,16 +245,25 @@ final class MacModel: ObservableObject {
             connected = value
             if value {
                 phoneName = name ?? (galaxyM34 ? "Galaxy M34 5G" : nil)
-                setClipboardEnabled(true)
+                if UserDefaults.standard.object(forKey: "clipboardEnabledV1") == nil {
+                    setClipboardEnabled(true)
+                }
             }
         case .paired(let value):
             paired = value
-            selectContactPeer(value ? UserDefaults.standard.string(forKey: "trustedAndroidPinV1") : nil)
+            let pin = value ? UserDefaults.standard.string(forKey: "trustedAndroidPinV1") : nil
+            if smsPeerPin != pin || !value {
+                smsPeerPin = pin
+                smsMessages = []
+                smsStatus = "Connect your phone to view SMS."
+            }
+            selectContactPeer(pin)
             contactsBridge.configure(port: value ? usbBridgePort : nil)
             if !value {
                 pairingRevision += 1
                 phoneName = nil
                 dismissedNotifications = []
+                desktopNotifications.clear()
                 clearAlertUndo()
                 chatMessages = []
                 draft = ""
@@ -193,19 +285,25 @@ final class MacModel: ObservableObject {
             }
         case .notificationsEnabled(let enabled):
             notificationsEnabled = enabled
+            desktopNotifications.setEnabled(enabled && showsPhoneAlerts)
             if !enabled {
                 phoneAlerts = []
                 clearAlertUndo()
             }
         case .notification(let notification):
-            guard !dismissedNotifications.contains(notification) else { return }
+            guard showsPhoneAlerts, !dismissedNotifications.contains(notification) else { return }
             dismissedNotifications.removeAll { $0.id == notification.id }
             if alertToRestore?.id == notification.id { clearAlertUndo() }
+            if !phoneAlerts.contains(where: { $0.notification == notification }) {
+                desktopNotifications.present(notification)
+            }
             let previous = phoneAlerts.filter { $0.id != notification.id }
             phoneAlerts = Array(([PhoneAlert(notification: notification)] + previous).prefix(30))
         case .clipboardReceiverReady(let value):
             clipboardReceiverReady = value
             updateClipboardWatcher()
+        case .clipboardReceived(let text, let reply):
+            reply(receiveClipboard(text))
         case .filesAvailable(let value): fileLimit = value
         case .cancelAvailable(let value): cancelAvailable = value
         case .fileReceived(let value):
@@ -221,6 +319,7 @@ final class MacModel: ObservableObject {
             activeAttachmentID = nil
             if saved, let filename = outgoingFilename { recordTransfer(filename, outgoing: true) }
             outgoingFilename = nil
+            sendingDroppedFile = false
             sendingFile = false
             cancelling = false
             sendProgress = nil
@@ -258,6 +357,17 @@ final class MacModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func refreshSMS() { server?.requestSMS() }
+
+    func clearSMSSendStatus() { smsSendStatus = nil }
+
+    func sendSMS(address: String, body: String) {
+        guard let server, directSMSAllowed, !smsSending, Wire.smsDraft(address: address, body: body) != nil else { return }
+        smsSendStatus = nil
+        smsSending = true
+        server.sendSMS(address: address, body: body)
     }
 
     func syncContacts() {
@@ -307,10 +417,17 @@ final class MacModel: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func checkClipboard() {
+    var canSendClipboard: Bool { connected && clipboardEnabled && clipboardReceiverReady }
+
+    func sendCurrentClipboard() {
+        checkClipboard(force: true)
+    }
+
+    private func checkClipboard(force: Bool = false) {
+        guard canSendClipboard else { return }
         let board = NSPasteboard.general
         let count = board.changeCount
-        guard count != clipboardChangeCount else { return }
+        guard force || count != clipboardChangeCount else { return }
         clipboardChangeCount = count
 
         if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
@@ -330,14 +447,40 @@ final class MacModel: ObservableObject {
         guard items.count == 1, let item = items.first,
               !item.types.contains(where: protectedTypes.contains),
               let text = item.string(forType: .string) ?? board.string(forType: .string),
-              !text.hasPrefix("privcont://pair/"),
-              (1...Wire.textLimit).contains(text.utf8.count) else {
-            clipboardStatus = "Sync supports plain text up to 4 KB. Protected copies stay on the Mac."
+              !text.isEmpty,
+              !text.hasPrefix("privcont://pair/") else {
+            clipboardStatus = "Sync supports plain text. Protected copies stay on the Mac."
             return
         }
         guard board.changeCount == count else { return }
         server?.sendClipboard(text)
         clipboardStatus = "Forwarded the latest Mac copy."
+    }
+
+    private func receiveClipboard(_ text: String) -> String {
+        guard connected, clipboardEnabled else { return "disabled" }
+        guard !text.hasPrefix("privcont://pair/") else { return "failed" }
+        let board = NSPasteboard.general
+        board.clearContents()
+        let copied = board.setString(text, forType: .string)
+        clipboardChangeCount = board.changeCount
+        if copied { clipboardStatus = "Copied from your phone. Ready to paste on this Mac." }
+        return copied ? "copied" : "failed"
+    }
+
+    func setShowsPhoneAlerts(_ enabled: Bool) {
+        showsPhoneAlerts = enabled
+        UserDefaults.standard.set(enabled, forKey: "showsPhoneAlertsV1")
+        desktopNotifications.setEnabled(enabled && notificationsEnabled)
+        if !enabled { clearAlertUndo() }
+    }
+
+    func refreshDesktopAlerts() { desktopNotifications.refreshPermission() }
+
+    func consumeNotificationOpenRequest() -> Bool {
+        guard shouldOpenNotifications else { return false }
+        shouldOpenNotifications = false
+        return true
     }
 
     func copyNotificationText(_ text: String) {
@@ -352,6 +495,7 @@ final class MacModel: ObservableObject {
         guard phoneAlerts.contains(where: { $0.id == alert.id }) else { return }
         clearAlertUndo()
         phoneAlerts.removeAll { $0.id == alert.id }
+        desktopNotifications.dismiss(alert.id)
         dismissedNotifications = Array(([alert.notification] + dismissedNotifications).prefix(100))
         alertToRestore = alert
         let timeout = DispatchWorkItem { [weak self] in self?.clearAlertUndo() }
@@ -420,15 +564,27 @@ final class MacModel: ObservableObject {
         server?.forgetPhone()
     }
 
+    func sendDroppedFile(_ url: URL) -> Bool {
+        guard canChooseFile, url.isFileURL,
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let server else { return false }
+        outgoingFilename = url.lastPathComponent
+        sendingDroppedFile = true
+        sendingFile = true
+        fileStatus = "Sending file…"
+        server.sendFile(url)
+        return true
+    }
+
     func chooseFile() {
         presentFilePicker(showInChat: false)
     }
 
-    func chooseChatAttachment() {
-        presentFilePicker(showInChat: true)
+    func chooseChatAttachment(smsThread: Int64? = nil) {
+        presentFilePicker(showInChat: true, smsThread: smsThread)
     }
 
-    private func presentFilePicker(showInChat: Bool) {
+    private func presentFilePicker(showInChat: Bool, smsThread: Int64? = nil) {
         guard canChooseFile else { return }
         choosingFile = true
         let revision = pairingRevision
@@ -436,6 +592,9 @@ final class MacModel: ObservableObject {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Send"
+        if smsThread != nil {
+            panel.message = "Send a file to your paired phone through Continuity."
+        }
         panel.begin { [weak self] response in
             guard let self else { return }
             self.choosingFile = false
@@ -446,773 +605,11 @@ final class MacModel: ObservableObject {
             self.sendingFile = true
             self.fileStatus = "Sending file…"
             if showInChat {
-                let message = ChatMessage(text: filename, outgoing: true, attachment: .init())
+                let message = ChatMessage(text: filename, outgoing: true, attachment: .init(), smsThread: smsThread)
                 self.activeAttachmentID = message.id
                 self.appendChat(message)
             }
             server.sendFile(url)
         }
-    }
-}
-
-struct PhoneNotificationsCard: View {
-    let connected: Bool
-    let enabled: Bool
-    let alerts: [PhoneAlert]
-    let canUndoDismissal: Bool
-    let dismiss: (PhoneAlert) -> Void
-    let undoDismissal: () -> Void
-    let copy: (String) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Phone notifications", systemImage: "bell")
-                .font(.headline)
-            if !connected {
-                Text("Waiting for your phone to reconnect.")
-                    .foregroundStyle(.secondary)
-            } else if !enabled {
-                Text("On Android, tap your Mac card, turn on Mirror notifications, and grant notification access.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                if alerts.isEmpty {
-                    Text("New phone notifications will appear here.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(alerts) { alert in
-                                PhoneNotificationRow(alert: alert, dismiss: { dismiss(alert) }, copy: copy)
-                            }
-                        }
-                    }
-                    .frame(maxHeight: .infinity)
-                }
-                if canUndoDismissal {
-                    HStack {
-                        Text("Notification dismissed").foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Undo", action: undoDismissal)
-                            .accessibilityLabel("Undo notification dismissal")
-                    }
-                    .font(.caption)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(20)
-        .continuityCard()
-    }
-
-}
-
-private final class NotificationSwipeState: ObservableObject {
-    @Published var translation: CGFloat = 0
-    @Published var copyRevealed = false
-}
-
-private struct PhoneNotificationRow: View {
-    let alert: PhoneAlert
-    let dismiss: () -> Void
-    let copy: (String) -> Void
-    @StateObject private var swipe = NotificationSwipeState()
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private let copyWidth: CGFloat = 94
-    private var cardOffset: CGFloat {
-        let origin = swipe.copyRevealed ? -copyWidth : 0
-        return min(110, max(alert.visibleText == nil ? 0 : -copyWidth, origin + swipe.translation))
-    }
-
-    var body: some View {
-        content
-            .background {
-                ContinuityPalette.card(for: colorScheme)
-                    .overlay { Rectangle().fill(.quaternary) }
-            }
-            .contentShape(Rectangle())
-            .offset(x: cardOffset)
-            .gesture(DragGesture(minimumDistance: 10, coordinateSpace: .global)
-                .onChanged { value in
-                    let delta = value.translation
-                    swipe.translation = abs(delta.width) > abs(delta.height) ? delta.width : 0
-                }
-                .onEnded { value in
-                    let delta = value.translation
-                    finishSwipe(abs(delta.width) > abs(delta.height) ? delta.width : 0)
-                })
-            .background {
-                if cardOffset > 0 {
-                    Color.red.opacity(0.85)
-                    Image(systemName: "xmark")
-                        .foregroundStyle(.white)
-                        .frame(width: 48)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityHidden(true)
-                } else if cardOffset < 0, let text = alert.visibleText {
-                    Button {
-                        copy(text)
-                        settle(revealCopy: false)
-                    } label: {
-                        Label("Copy text", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: copyWidth)
-                            .frame(maxHeight: .infinity)
-                            .background(ContinuityPalette.actionBlue)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .allowsHitTesting(swipe.copyRevealed)
-                    .accessibilityHidden(!swipe.copyRevealed)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .background {
-                NotificationHorizontalScroll(
-                    onChange: { swipe.translation = $0 },
-                    onFinish: finishSwipe
-                )
-            }
-            .contextMenu {
-                if let text = alert.visibleText {
-                    Button("Copy text", systemImage: "doc.on.doc") { copy(text) }
-                }
-                Button("Dismiss", systemImage: "xmark", action: dismiss)
-            }
-    }
-
-    private func finishSwipe(_ translation: CGFloat) {
-        if translation >= 64, !swipe.copyRevealed {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { dismiss() }
-        } else if translation >= 28 {
-            settle(revealCopy: false)
-        } else if translation <= -32, alert.visibleText != nil {
-            settle(revealCopy: true)
-        } else {
-            settle(revealCopy: swipe.copyRevealed)
-        }
-    }
-
-    private func settle(revealCopy: Bool) {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
-            swipe.translation = 0
-            swipe.copyRevealed = revealCopy
-        }
-    }
-
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(verbatim: alert.notification.app).font(.caption.bold()).lineLimit(1)
-                Spacer(minLength: 8)
-                Text(alert.receivedAt, style: .time).font(.caption)
-            }
-            .foregroundStyle(.secondary)
-            if let title = alert.notification.title {
-                Text(verbatim: title).font(.subheadline.bold())
-            }
-            if let body = alert.notification.body {
-                Text(verbatim: body).font(.subheadline)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct PairingDashboard: View {
-    @ObservedObject var model: MacModel
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 22) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Connect your Android phone")
-                    .font(.title2.bold())
-                Text("Scan a one-time code from the Continuity Android app. Pairing stays on your local network and the code expires in two minutes.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(model.offer == nil ? "Create pairing code" : "Generate new code") {
-                    model.server?.openPairing()
-                }
-                .buttonStyle(ContinuityPrimaryButtonStyle())
-                .disabled(!model.available)
-                .keyboardShortcut("p", modifiers: [.command])
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            VStack(spacing: 12) {
-                if let offer = model.offer, let code = PairingQRCode.image(for: offer) {
-                    Image(code, scale: 1, label: Text("Android pairing QR code"))
-                        .interpolation(.none)
-                        .padding(12)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    Button("Copy pairing code") {
-                        NSPasteboard.general.prepareForNewContents(with: [.currentHostOnly])
-                        NSPasteboard.general.setString(offer, forType: .string)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Image(systemName: "qrcode")
-                        .font(.system(size: 78, weight: .light))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 190, height: 190)
-                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-            }
-        }
-        .padding(28)
-        .continuityCard()
-    }
-}
-
-private final class ForgetButtonHover: ObservableObject {
-    @Published var isHovered = false
-}
-
-struct DeviceCard: View {
-    @ObservedObject var model: MacModel
-    @StateObject private var forgetButtonHover = ForgetButtonHover()
-    private static let galaxyM34Image = Bundle.main.url(forResource: "GalaxyM34", withExtension: "png")
-        .flatMap { NSImage(contentsOf: $0) }
-
-    var body: some View {
-        HStack(spacing: 16) {
-            Group {
-                if model.connectedGalaxyM34, let image = Self.galaxyM34Image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                } else {
-                    ZStack {
-                        Circle().fill(ContinuityPalette.brandGradient.opacity(0.16))
-                        Image(systemName: "iphone.gen3")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(ContinuityPalette.blue)
-                    }
-                }
-            }
-            .frame(width: 54, height: 54)
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(model.phoneName ?? "Android phone")
-                    .font(.headline)
-                    .lineLimit(2)
-                Label(model.connected ? "Connected on your local network" : "Waiting for your phone to reconnect", systemImage: model.connected ? "checkmark.circle.fill" : "clock")
-                    .font(.subheadline)
-                    .foregroundStyle(model.connected ? .green : .secondary)
-            }
-            Spacer()
-            Button("Forget Phone") {
-                model.confirmingForget = true
-            }
-            .buttonStyle(ContinuityPrimaryButtonStyle(
-                showsDestructiveHover: forgetButtonHover.isHovered
-            ))
-            .fixedSize()
-            .onHover { forgetButtonHover.isHovered = $0 }
-            .alert("Forget this phone?", isPresented: $model.confirmingForget) {
-                Button("Cancel", role: .cancel) {}
-                Button("Forget Phone", role: .destructive, action: model.forget)
-            } message: {
-                Text("You’ll need a new pairing code to connect it again.")
-            }
-        }
-        .padding(20)
-        .continuityCard()
-    }
-}
-
-struct TransferCard: View {
-    @ObservedObject var model: MacModel
-
-    private var currentTransfer: (label: String, progress: ContinuityServer.TransferProgress)? {
-        if let progress = model.sendProgress { return ("Sending file", progress) }
-        if let progress = model.receiveProgress { return ("Receiving file", progress) }
-        return nil
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(currentTransfer?.label ?? "Files")
-                        .font(.title3.bold())
-                    Text(transferSubtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Send file", systemImage: "paperplane.fill", action: model.chooseFile)
-                    .buttonStyle(ContinuityPrimaryButtonStyle())
-                    .disabled(!model.canChooseFile)
-            }
-
-            if let transfer = currentTransfer {
-                TransferProgressView(label: transfer.label, progress: transfer.progress)
-                HStack {
-                    if let status = model.fileStatus { Text(status).foregroundStyle(.secondary) }
-                    Spacer()
-                    if model.canCancelFile {
-                        Button("Cancel transfer", role: .destructive, action: model.cancelFile)
-                            .buttonStyle(.bordered)
-                    }
-                }
-            } else {
-                HStack(spacing: 12) {
-                    Image(systemName: "arrow.left.arrow.right")
-                        .foregroundStyle(ContinuityPalette.blue)
-                        .accessibilityHidden(true)
-                    Text("Choose any file to send. There’s no app file-size limit.")
-                        .foregroundStyle(.secondary)
-                }
-                if let status = model.fileStatus { Text(status).font(.subheadline).foregroundStyle(.secondary) }
-            }
-            if !model.recentTransfers.isEmpty {
-                DisclosureGroup("Recent transfers") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.recentTransfers) { transfer in
-                            HStack(spacing: 8) {
-                                Label(transfer.filename, systemImage: transfer.outgoing ? "arrow.up" : "arrow.down")
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .accessibilityLabel("\(transfer.outgoing ? "Sent" : "Received") \(transfer.filename)")
-                                Spacer()
-                                Text(transfer.time.formatted(date: .abbreviated, time: .shortened))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .font(.subheadline)
-                        }
-                    }
-                    .padding(.top, 10)
-                }
-            }
-        }
-        .padding(22)
-        .continuityCard(prominent: currentTransfer != nil)
-    }
-
-    private var transferSubtitle: String {
-        if !model.connected { return "Your phone will be ready when it reconnects." }
-        if model.fileLimit == Wire.legacyFileLimit { return "Update Android to send files over 16 MiB." }
-        return "Received files are saved in Downloads / Continuity."
-    }
-}
-
-private struct TransferProgressView: View {
-    let label: String
-    let progress: ContinuityServer.TransferProgress
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let total = progress.total, total > 0, !progress.finishing {
-                ProgressView(value: min(1, Double(progress.bytes) / Double(total)))
-                    .tint(ContinuityPalette.blue)
-                HStack {
-                    Text(ByteCountFormatter.string(fromByteCount: progress.bytes, countStyle: .file))
-                    Spacer()
-                    Text("of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
-                }
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-            } else {
-                ProgressView()
-                    .tint(ContinuityPalette.blue)
-                Text(progress.finishing ? "Finishing securely…" : ByteCountFormatter.string(fromByteCount: progress.bytes, countStyle: .file))
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label) progress")
-    }
-}
-
-struct ClipboardCard: View {
-    @ObservedObject var model: MacModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                Image(systemName: "doc.on.clipboard")
-                    .font(.title3)
-                    .foregroundStyle(ContinuityPalette.blue)
-                    .accessibilityHidden(true)
-                Spacer()
-                Toggle("Clipboard sharing", isOn: Binding(
-                    get: { model.clipboardEnabled }, set: model.setClipboardEnabled
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .accessibilityLabel("Clipboard sharing")
-            }
-            Text("Clipboard sharing").font(.headline)
-            Text(model.clipboardEnabled
-                 ? (model.clipboardReceiverReady ? "New plain-text copies on this Mac will be available to paste on your phone." : "Waiting for Android to enable clipboard sharing.")
-                 : "Keep copied text on this Mac until you turn it on.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let status = model.clipboardStatus {
-                Text(status).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .padding(20)
-        .continuityCard()
-    }
-}
-
-struct ActivityCard: View {
-    @ObservedObject var model: MacModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Latest activity").font(.headline)
-            if let error = model.fileReceiveError {
-                ActivityRow(icon: "exclamationmark.triangle.fill", color: .red, title: "File transfer needs attention", detail: error)
-            } else if let name = model.receivedFile {
-                ActivityRow(icon: "arrow.down.doc.fill", color: .green, title: "Received \(name)", detail: "Saved to Downloads / Continuity")
-            } else if let received = model.received {
-                ActivityRow(icon: "text.bubble.fill", color: ContinuityPalette.blue, title: "Message received", detail: received)
-            } else {
-                ActivityRow(icon: "shield.checkered", color: ContinuityPalette.blue, title: "Ready for a private transfer", detail: "Pairing and transfer stay on your local network.")
-            }
-        }
-        .padding(20)
-        .continuityCard()
-    }
-}
-
-private struct ActivityRow: View {
-    let icon: String
-    let color: Color
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Image(systemName: icon)
-                .foregroundStyle(color)
-                .frame(width: 18)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct FallbackCard: View {
-    let route: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Connection fallback").font(.headline)
-            Text("If discovery is blocked by the network, enter this address in Continuity on Android.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            if let route {
-                Text(route)
-                    .font(.system(.body, design: .monospaced, weight: .medium))
-                    .textSelection(.enabled)
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else {
-                Text("Available after the local listener starts.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(20)
-        .continuityCard()
-    }
-}
-
-struct ChatView: View {
-    @ObservedObject var model: MacModel
-
-    var body: some View {
-        VStack(spacing: 12) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    if model.chatMessages.isEmpty {
-                        Text("No messages yet")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                    } else {
-                        LazyVStack(spacing: 6) {
-                            ForEach(model.chatMessages) { message in
-                                MacChatBubble(message: message, model: model)
-                                    .id(message.id)
-                            }
-                        }
-                        .padding(.vertical, 8)
-                    }
-                }
-                .onAppear {
-                    if let last = model.chatMessages.last { proxy.scrollTo(last.id, anchor: .bottom) }
-                }
-                .onChange(of: model.chatMessages.last?.id) { id in
-                    if let id { proxy.scrollTo(id, anchor: .bottom) }
-                }
-            }
-            if !model.connected {
-                Text("Waiting for your phone to reconnect.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if model.draft.utf8.count > Wire.textLimit {
-                Text("Message is too long.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            GlowingMessageField(
-                text: $model.draft,
-                isEnabled: model.connected &&
-                    !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                    model.draft.utf8.count <= Wire.textLimit,
-                canAttach: model.canChooseFile,
-                attach: model.chooseChatAttachment,
-                send: model.send
-            )
-        }
-        .padding(20)
-        .frame(minWidth: 520, minHeight: 420)
-        .background(ContinuityBackground())
-    }
-}
-
-private struct MacChatBubble: View {
-    let message: ChatMessage
-    let model: MacModel
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
-            if let attachment = message.attachment {
-                attachmentBubble(attachment)
-            } else {
-                Text(message.text)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(message.outgoing ? Color.white : Color.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        message.outgoing ? ContinuityPalette.actionBlue : ContinuityPalette.card(for: colorScheme),
-                        in: RoundedRectangle(cornerRadius: 14)
-                    )
-            }
-            Text("\(message.outgoing ? "You" : model.phoneName ?? "Phone") · \(message.time.formatted(date: .abbreviated, time: .shortened))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: 360, alignment: message.outgoing ? .trailing : .leading)
-        .frame(maxWidth: .infinity, alignment: message.outgoing ? .trailing : .leading)
-    }
-
-    private func attachmentBubble(_ attachment: ChatMessage.Attachment) -> some View {
-        let active = message.id == model.activeAttachmentID
-        return VStack(alignment: .leading, spacing: 8) {
-            Label {
-                Text(message.text)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            } icon: {
-                Image(systemName: "doc")
-                    .foregroundStyle(ContinuityPalette.blue)
-            }
-            .font(.body.weight(.semibold))
-
-            if active {
-                if let progress = model.sendProgress {
-                    TransferProgressView(label: "Attachment", progress: progress)
-                } else {
-                    ProgressView()
-                        .tint(ContinuityPalette.blue)
-                        .accessibilityLabel("Attachment progress")
-                }
-                HStack {
-                    Text(model.fileStatus ?? "Sending file…")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if model.canCancelFile {
-                        Button("Cancel", role: .destructive, action: model.cancelFile)
-                            .accessibilityLabel("Cancel attachment transfer")
-                    }
-                }
-                .font(.subheadline)
-            } else {
-                Text(attachment.result ?? "Transfer interrupted.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(12)
-        .background(ContinuityPalette.card(for: colorScheme), in: RoundedRectangle(cornerRadius: 14))
-    }
-}
-
-private struct GlowingMessageField: View {
-    @Binding var text: String
-    let isEnabled: Bool
-    let canAttach: Bool
-    let attach: () -> Void
-    let send: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        HStack(spacing: 10) {
-            TextField("Message to your phone…", text: $text)
-                .textFieldStyle(.plain)
-                .font(.body)
-                .foregroundStyle(colorScheme == .dark ? Color.white.opacity(0.94) : Color.black.opacity(0.88))
-                .onSubmit(send)
-
-            Button(action: attach) {
-                Image(systemName: "paperclip")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(canAttach ? Color.primary : Color.secondary.opacity(0.55))
-            .background(Color.secondary.opacity(0.12), in: Circle())
-            .disabled(!canAttach)
-            .accessibilityLabel("Attach file")
-            .help("Attach file")
-
-            Button(action: send) {
-                Image(systemName: "paperplane")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(isEnabled ? .white : .secondary)
-            .background {
-                Circle().fill(isEnabled ? ContinuityPalette.actionBlue : Color.secondary.opacity(0.18))
-            }
-            .disabled(!isEnabled)
-            .accessibilityLabel("Send message")
-        }
-        .padding(.leading, 16)
-        .padding(.trailing, 7)
-        .padding(.vertical, 7)
-        .background {
-            Capsule()
-                .fill(fieldFill)
-                .shadow(color: ContinuityPalette.blue.opacity(colorScheme == .dark ? 0.28 : 0.2), radius: 12, y: 4)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(ContinuityPalette.blue, lineWidth: 1.5)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Quick message")
-    }
-
-    private var fieldFill: LinearGradient {
-        let base = ContinuityPalette.canvas(for: colorScheme)
-        return LinearGradient(
-            colors: [ContinuityPalette.blue.opacity(colorScheme == .dark ? 0.18 : 0.08), base, base],
-            startPoint: .leading,
-            endPoint: .trailing
-        )
-    }
-}
-
-private struct ContinuityBackground: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        ContinuityPalette.canvas(for: colorScheme)
-            .ignoresSafeArea()
-    }
-}
-
-private enum ContinuityPalette {
-    static let blue = color(0x2D7FF9)
-    static let actionBlue = color(0x1764D6)
-    static let actionRed = color(0xB42335)
-    static let brandGradient = LinearGradient(
-        colors: [color(0x1C2C41), actionBlue], startPoint: .topLeading, endPoint: .bottomTrailing
-    )
-
-    static func canvas(for scheme: ColorScheme) -> Color {
-        color(scheme == .dark ? 0x101317 : 0xF4F6F8)
-    }
-
-    static func card(for scheme: ColorScheme) -> Color {
-        scheme == .dark ? color(0x1D242D) : .white
-    }
-
-    static func color(_ hex: UInt32) -> Color {
-        Color(
-            red: Double((hex >> 16) & 0xFF) / 255,
-            green: Double((hex >> 8) & 0xFF) / 255,
-            blue: Double(hex & 0xFF) / 255
-        )
-    }
-}
-
-private struct ContinuityPrimaryButtonStyle: ButtonStyle {
-    var showsDestructiveHover = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.callout.weight(.semibold))
-            .foregroundStyle(isEnabled ? Color.white : Color.secondary)
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .background {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(backgroundColor(isPressed: configuration.isPressed))
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: showsDestructiveHover)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func backgroundColor(isPressed: Bool) -> Color {
-        guard isEnabled else {
-            return ContinuityPalette.color(colorScheme == .dark ? 0x2A333E : 0xEFF2F6)
-        }
-        let color = showsDestructiveHover ? ContinuityPalette.actionRed : ContinuityPalette.actionBlue
-        return color.opacity(isPressed ? 0.8 : 1)
-    }
-}
-
-private struct ContinuityCardModifier: ViewModifier {
-    let prominent: Bool
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content
-            .background(ContinuityPalette.card(for: colorScheme), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(prominent ? ContinuityPalette.blue.opacity(0.3) : Color.primary.opacity(0.08), lineWidth: prominent ? 1.5 : 1)
-            }
-            .shadow(color: Color.black.opacity(0.045), radius: 16, y: 6)
-    }
-}
-
-private extension View {
-    func continuityCard(prominent: Bool = false) -> some View {
-        modifier(ContinuityCardModifier(prominent: prominent))
     }
 }

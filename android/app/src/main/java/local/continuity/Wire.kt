@@ -53,10 +53,17 @@ internal object Wire {
         }
     }
 
-    data class MirroredNotification(val id: String, val app: String, val title: String?, val body: String?) {
+    const val notificationIconLimit = 8_192
+
+    data class MirroredNotification(
+        val id: String, val app: String, val title: String?, val body: String?, val icon: String? = null
+    ) {
         fun valid() = id.matches(idPattern) && validDeviceName(app) &&
             (title == null || validNotificationText(title, 640)) &&
-            (body == null || validNotificationText(body, 2_048))
+            (body == null || validNotificationText(body, 2_048)) &&
+            (icon == null || (icon.length in 1..10_924 && runCatching {
+                java.util.Base64.getDecoder().decode(icon).size in 1..notificationIconLimit
+            }.getOrDefault(false)))
     }
 
     private fun validNotificationText(value: String, limit: Int) =
@@ -82,10 +89,16 @@ internal object Wire {
         val largeFiles: Boolean? = null, val macName: String? = null, val galaxyM34: Boolean? = null,
         val phoneName: String? = null, val notifications: Boolean? = null,
         val notification: MirroredNotification? = null, val deviceControls: Boolean? = null,
-        val phoneState: PhoneState? = null, val contacts: Boolean? = null, val contact: Contact? = null
+        val phoneState: PhoneState? = null, val contacts: Boolean? = null, val contact: Contact? = null, val sms: Boolean? = null, val smsDirect: Boolean? = null, val photos: Boolean? = null, val filePreview: Boolean? = null, val mirror: Boolean? = null,
+        val clipboardUpload: Boolean? = null
     ) {
         fun valid(): Boolean {
+            if (clipboardUpload != null && (clipboard != true || type !in setOf("pair", "resume", "ready"))) return false
             if (deviceControls != null && type !in setOf("pair", "resume", "ready")) return false
+            if (mirror != null && type !in setOf("pair", "resume", "ready")) return false
+            if (photos != null && type !in setOf("pair", "resume", "ready")) return false
+            if (sms != null && type !in setOf("pair", "resume", "ready")) return false
+            if (smsDirect != null && (sms != true || type !in setOf("pair", "resume", "ready"))) return false
             if (contacts != null && type !in setOf("pair", "resume", "ready")) return false
             if (contact != null && type != "contact") return false
             if (phoneState != null && type != "phone-state") return false
@@ -94,6 +107,7 @@ internal object Wire {
             if (macName != null && (type != "ready" || !validDeviceName(macName))) return false
             if (phoneName != null && ((type != "pair" && type != "resume") || !validDeviceName(phoneName))) return false
             if (galaxyM34 != null && type != "pair" && type != "resume") return false
+            if (filePreview != null && (type != "file-start" || !filePreview)) return false
             if (type.startsWith("file-")) {
                 if (token != null || files != null || fileCancel != null || clipboard != null || largeFiles != null ||
                     fileId == null || !fileId.matches(idPattern) || text == null) return false
@@ -107,10 +121,39 @@ internal object Wire {
                     else -> false
                 }
             }
+            if (type in setOf("clipboard-start", "clipboard-chunk", "clipboard-end")) {
+                if (token != null || files != null || fileCancel != null || clipboard != null || largeFiles != null ||
+                    fileSize != null || fileId == null || !fileId.matches(idPattern)) return false
+                return when (type) {
+                    "clipboard-start", "clipboard-end" -> text == null
+                    "clipboard-chunk" -> text != null && chunk(text) != null
+                    else -> false
+                }
+            }
             if (fileId != null || fileSize != null || ((fileCancel == true || largeFiles == true) && files != true) ||
                 ((files != null || fileCancel != null || largeFiles != null) && type !in setOf("pair", "resume", "ready"))) return false
             if (clipboard != null && type !in setOf("pair", "resume", "ready", "clipboard-state")) return false
             return when (type) {
+            "mirror-status" -> token == null && text in setOf("sharing", "stopped")
+            "mirror-stop" -> token == null && text == null
+            "mirror-input" -> token == null && (text?.toByteArray(Charsets.UTF_8)?.size ?: 0) in 1..1024
+            "photos-cancel-video" -> token == null && text?.matches(idPattern) == true
+            "photos-access" -> token == null && text in setOf("allowed", "denied")
+            "photos-request", "photos-result" -> {
+                val (id, payload) = splitSmsFrame(text) ?: return false
+                token == null && id.matches(idPattern) &&
+                    payload.toByteArray(Charsets.UTF_8).size in 1..(if (type == "photos-request") 512 else 24_000)
+            }
+            "sms-request", "sms-end", "sms-denied", "sms-error" -> token == null && text == null
+            "sms-send-access" -> token == null && text in setOf("allowed", "denied")
+            "sms-send", "sms-result" -> {
+                val (id, payload) = splitSmsFrame(text) ?: return false
+                token == null && id.matches(idPattern) &&
+                    if (type == "sms-send") SmsDraft.parse(payload) != null
+                    else payload in setOf("sent", "denied", "no-sim", "failed", "partial", "unknown", "busy")
+            }
+            "sms-compose" -> token == null && text != null && SmsDraft.parse(text) != null
+            "sms-item" -> token == null && text != null && text.toByteArray(Charsets.UTF_8).size in 1..8192
             "contact" -> contact?.valid() == true && token == null && text == null
             "contacts-access" -> token == null && (text == "allowed" || text == "denied")
             "contacts-request", "contacts-begin", "contacts-end", "contacts-error" -> token == null && text == null
@@ -121,6 +164,7 @@ internal object Wire {
             "notification-state" -> notifications != null && token == null && text == null
             "notification" -> notification?.valid() == true && token == null && text == null
             "clipboard-state" -> clipboard != null && token == null && text == null && files == null && fileCancel == null
+            "clipboard-result" -> token == null && text in setOf("copied", "disabled", "failed")
             "pair" -> token?.let(hexPattern::matches) == true && text == null
             "resume", "ready", "ping", "pong" -> token == null && text == null
             "text", "clipboard" -> token == null && text?.let {
@@ -129,6 +173,12 @@ internal object Wire {
             else -> false
             }
         }
+    }
+
+    fun splitSmsFrame(text: String?): Pair<String, String>? {
+        if (text == null || text.length <= 33 || text[32] != '\n') return null
+        val id = text.substring(0, 32)
+        return id to text.substring(33)
     }
 
     private val idPattern = Regex("[0-9a-f]{32}")
@@ -164,6 +214,15 @@ internal object Wire {
         return ByteArray(size).also { input.readFully(it) }
     }
 
+    const val mirrorFrameLimit = 256 * 1024
+
+    fun writeMirrorFrame(output: DataOutputStream, bytes: ByteArray) {
+        require(bytes.size in 1..mirrorFrameLimit)
+        output.writeInt(bytes.size or 0xc0000000.toInt())
+        output.write(bytes)
+        output.flush()
+    }
+
     fun writeBinaryChunk(output: DataOutputStream, bytes: ByteArray, count: Int) {
         require(count in 1..minOf(bytes.size, binaryChunkLimit))
         output.writeInt(count or Int.MIN_VALUE)
@@ -188,7 +247,7 @@ internal object Wire {
             val record = it.asJsonObject
             MirroredNotification(record.string("id") ?: throw IOException("Missing notification ID"),
                 record.string("app") ?: throw IOException("Missing notification app"),
-                record.string("title"), record.string("body"))
+                record.string("title"), record.string("body"), record.string("icon"))
         }
         val phoneState = json.get("phoneState")?.takeUnless { it.isJsonNull }?.let {
             if (!it.isJsonObject) throw IOException("Invalid phone state")
@@ -220,7 +279,7 @@ internal object Wire {
         val message = Message(type, json.string("token"), json.string("text"), json.string("fileId"),
             json.boolean("files"), json.boolean("fileCancel"), fileSize, json.boolean("clipboard"),
             json.boolean("largeFiles"), json.string("macName"), json.boolean("galaxyM34"), json.string("phoneName"),
-            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact)
+            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact, json.boolean("sms"), json.boolean("smsDirect"), json.boolean("photos"), json.boolean("filePreview"), json.boolean("mirror"), json.boolean("clipboardUpload"))
         if (!message.valid()) throw IOException("Invalid message")
         return message
     }
@@ -237,6 +296,7 @@ internal object Wire {
             message.fileCancel?.let { addProperty("fileCancel", it) }
             message.fileSize?.let { addProperty("fileSize", it) }
             message.clipboard?.let { addProperty("clipboard", it) }
+            message.clipboardUpload?.let { addProperty("clipboardUpload", it) }
             message.largeFiles?.let { addProperty("largeFiles", it) }
             message.macName?.let { addProperty("macName", it) }
             message.galaxyM34?.let { addProperty("galaxyM34", it) }
@@ -244,6 +304,11 @@ internal object Wire {
             message.notifications?.let { addProperty("notifications", it) }
             message.deviceControls?.let { addProperty("deviceControls", it) }
             message.contacts?.let { addProperty("contacts", it) }
+            message.sms?.let { addProperty("sms", it) }
+            message.filePreview?.let { addProperty("filePreview", it) }
+            message.mirror?.let { addProperty("mirror", it) }
+            message.photos?.let { addProperty("photos", it) }
+            message.smsDirect?.let { addProperty("smsDirect", it) }
             message.contact?.let { add("contact", gson.toJsonTree(it)) }
             message.phoneState?.let { state ->
                 add("phoneState", JsonObject().apply {
@@ -261,6 +326,7 @@ internal object Wire {
                     addProperty("app", item.app)
                     item.title?.let { addProperty("title", it) }
                     item.body?.let { addProperty("body", it) }
+                    item.icon?.let { addProperty("icon", it) }
                 })
             }
         }

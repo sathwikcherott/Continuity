@@ -2,12 +2,13 @@ import SwiftUI
 
 @MainActor
 final class USBPhoneStatus: ObservableObject {
+    @Published private(set) var hasScanned = false
+    @Published private(set) var device: USBPhoneStorage.Device?
     @Published private(set) var enabled: Bool?
     @Published private(set) var battery: USBPhoneStorage.BatteryStatus?
     @Published private(set) var changing = false
     @Published private(set) var message: String?
 
-    private var serial: String?
     private var revision = 0
 
     func watch() async {
@@ -19,10 +20,11 @@ final class USBPhoneStatus: ObservableObject {
                 }.value
                 guard !Task.isCancelled else { return }
                 if currentRevision == revision {
-                    if serial != snapshot?.serial { message = nil }
-                    serial = snapshot?.serial
+                    if device?.serial != snapshot?.device.serial { message = nil }
+                    if device != snapshot?.device { device = snapshot?.device }
                     if enabled != snapshot?.enabled { enabled = snapshot?.enabled }
                     if battery != snapshot?.battery { battery = snapshot?.battery }
+                    if !hasScanned { hasScanned = true }
                 }
             }
             do {
@@ -34,7 +36,7 @@ final class USBPhoneStatus: ObservableObject {
     }
 
     func toggle() {
-        guard let serial, enabled != nil, !changing else { return }
+        guard let serial = device?.serial, enabled != nil, !changing else { return }
         revision += 1
         changing = true
         message = nil
@@ -65,10 +67,10 @@ final class USBPhoneStatus: ObservableObject {
     }
 
     private nonisolated static func readState() throws -> (
-        serial: String, enabled: Bool?, battery: USBPhoneStorage.BatteryStatus?
+        device: USBPhoneStorage.Device, enabled: Bool?, battery: USBPhoneStorage.BatteryStatus?
     ) {
         let storage = try USBPhoneStorage()
         let device = try storage.discover()
-        return (device.serial, try? storage.doNotDisturbEnabled(on: device), try? storage.batteryStatus(on: device))
+        return (device, try? storage.doNotDisturbEnabled(on: device), try? storage.batteryStatus(on: device))
     }
 }
