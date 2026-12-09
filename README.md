@@ -1,6 +1,40 @@
-# Continuity
+<p align="center"><img src="docs/media/project-banner.svg" width="100%" alt="Continuity — A private local link between your Android phone and Mac."></p>
 
-A private, single-phone link between Android and macOS. The first milestone pairs the devices, exchanges test text in both directions, and reconnects when the Mac is rediscovered. Both apps talk directly over the local network.
+<h1 align="center">Continuity</h1>
+<p align="center">A private local link between your Android phone and Mac.</p>
+<p align="center"><kbd>macOS 13+</kbd> &nbsp; <kbd>Android 14+</kbd> &nbsp; <kbd>Swift</kbd> &nbsp; <kbd>Kotlin</kbd></p>
+
+Continuity pairs one Android phone with a Mac and connects them directly over the local network. Its core supports authenticated reconnection, text exchange, clipboard delivery, and streamed file transfers.
+
+## What this source supports
+
+| Capability | Behavior and limits |
+| --- | --- |
+| Pairing | QR or pasted code, short-lived pairing tokens, and pinned TLS identity |
+| Reconnection | Saved pairing with Bonjour discovery and an address/port fallback |
+| Files | Bidirectional streaming, byte progress, checksum verification, cancellation, and receiver confirmation |
+| Clipboard | Automatic Mac-to-Android plain-text delivery; Android background clipboard access is restricted |
+| Phone integration | Notification, contact, phone-status, and gallery-related code is included |
+| Workspace | Mac sidebar includes Files, Photos, Messages, Contacts, Mirror, Notifications, and Settings; a menu entry alone does not imply a complete feature |
+
+This README describes the default branch. Features in newer local builds or other branches can differ.
+
+## Connection and transfer architecture
+
+```mermaid
+flowchart TD
+    Pair["QR or pasted pairing code"] --> Trust["Saved identity and certificate pin"]
+    Discover["Bonjour or explicit address"] --> TLS["Authenticated local TLS connection"]
+    Trust --> TLS
+    TLS --> Text["Text and clipboard messages"]
+    TLS --> Files["Chunked file transfer"]
+    Files --> Verify["Size and checksum verification"]
+    Verify --> Save["Downloads / Continuity"]
+```
+
+Files move between the paired devices without a cloud relay. Interrupted transfers discard partial data and do not resume automatically. Detailed build, pairing, clipboard, and transfer behavior is documented below.
+
+## Requirements
 
 | App | Requirements | Entry point |
 | --- | --- | --- |
