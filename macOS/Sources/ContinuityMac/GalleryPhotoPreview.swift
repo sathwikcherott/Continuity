@@ -163,7 +163,7 @@ struct GalleryPhotoPreview<Item: Identifiable>: View {
             .padding(18)
             .frame(width: 810, height: 580)
             .background(GoogleTheme.canvas(for: .dark).opacity(0.02))
-            .background(GalleryPreviewKeyboard { key in
+            .background(GalleryPreviewKeyboard(onClickOutside: { dismiss() }) { key in
                 switch Int(key) {
                 case kVK_Space, kVK_Escape: dismiss()
                 case kVK_LeftArrow: move(-1)
@@ -328,13 +328,23 @@ private struct GalleryVideoPlayer: NSViewRepresentable {
 }
 
 private struct GalleryPreviewKeyboard: NSViewRepresentable {
+    let onClickOutside: () -> Void
     let handle: (UInt16) -> Bool
 
-    func makeNSView(context: Context) -> MonitorView { MonitorView() }
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.onClickOutside = onClickOutside
+        view.handle = handle
+        return view
+    }
 
-    func updateNSView(_ view: MonitorView, context: Context) { view.handle = handle }
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.onClickOutside = onClickOutside
+        view.handle = handle
+    }
 
     final class MonitorView: NSView {
+        var onClickOutside: (() -> Void)?
         var handle: ((UInt16) -> Bool)?
         private var monitor: Any?
 
@@ -343,8 +353,16 @@ private struct GalleryPreviewKeyboard: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, event.window === window,
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+                guard let self, let window = self.window else { return event }
+                if event.type == .leftMouseDown {
+                    if let parent = window.sheetParent, event.window === parent {
+                        self.onClickOutside?()
+                        return nil
+                    }
+                    return event
+                }
+                guard event.window === window,
                       event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
                 if event.isARepeat && [kVK_Space, kVK_Escape].contains(Int(event.keyCode)) { return nil }
                 return self.handle?(event.keyCode) == true ? nil : event

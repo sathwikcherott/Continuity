@@ -194,6 +194,13 @@ struct USBMirrorView: View {
                         .font(.subheadline)
                         .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                         .multilineTextAlignment(.center)
+                    if device == nil {
+                        GoogleStatusPill(
+                            text: "USB mirror only works when USB debugging is on",
+                            showDot: false,
+                            tone: .warning
+                        )
+                    }
                     Button("Start Mirroring") {
                         if let device { session.start(with: device) }
                     }

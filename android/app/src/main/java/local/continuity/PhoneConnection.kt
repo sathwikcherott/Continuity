@@ -377,6 +377,7 @@ internal class PhoneConnection(private val context: Context) {
                 val message = Wire.readMessage(input, header)
                 if (message.type.startsWith("file-") && fileLimit == null) throw IOException("Files not negotiated")
                 when (message.type) {
+                    "ping" -> writer.execute { runCatching { Wire.write(output, Wire.Message("pong")) } }
                     "pong" -> Unit
                     "mirror-stop" -> (mirror ?: throw IOException("Mirroring not negotiated")).stop()
                     "mirror-input" -> (mirror ?: throw IOException("Mirroring not negotiated")).input(requireNotNull(message.text))
@@ -429,6 +430,13 @@ internal class PhoneConnection(private val context: Context) {
                         if (!deviceControls) throw IOException("Phone controls not negotiated")
                         val result = setPhoneDoNotDisturb(context, message.text == "on")
                         if (!replies.offer(Wire.Message("dnd-result", text = result))) {
+                            throw IOException("Device control replies are full")
+                        }
+                    }
+                    "sound-set" -> {
+                        if (!deviceControls) throw IOException("Phone controls not negotiated")
+                        val result = setPhoneSoundMode(context, requireNotNull(message.text))
+                        if (!replies.offer(Wire.Message("sound-result", text = result))) {
                             throw IOException("Device control replies are full")
                         }
                     }

@@ -28,6 +28,36 @@ struct ContinuityApp: App {
                     .disabled(!model.canSendClipboard)
             }
         }
+
+        MenuBarExtra(
+            "Continuity",
+            systemImage: model.connected ? "laptopcomputer.and.iphone" : "iphone.slash"
+        ) {
+            Text(model.phoneName ?? (model.paired ? "Android phone" : "No paired phone"))
+            Text(model.connected
+                 ? (model.usbLink ? "USB connected" : "LAN connected")
+                 : (model.paired ? "Waiting to reconnect" : "Disconnected"))
+            Divider()
+            if !model.connected {
+                Button(model.connecting ? "Connecting…" : "Connect") {
+                    model.reconnect()
+                }
+                .disabled(model.connecting)
+            }
+            Button(model.clipboardEnabled ? "Disable Clipboard Sharing" : "Enable Clipboard Sharing") {
+                model.setClipboardEnabled(!model.clipboardEnabled)
+            }
+            Button("Send Clipboard to Phone", action: model.sendCurrentClipboard)
+                .disabled(!model.canSendClipboard)
+            Divider()
+            Button("Open Continuity") {
+                NSApp.activate(ignoringOtherApps: true)
+                NSWorkspace.shared.open(Bundle.main.bundleURL)
+            }
+            Button("Quit Continuity") {
+                NSApplication.shared.terminate(nil)
+            }
+        }
     }
 }
 
@@ -67,11 +97,17 @@ final class MacModel: ObservableObject {
     private static let chatHistoryLimit = 200
     private static let transferHistoryKey = "transferHistoryV1"
     private static let transferHistoryLimit = 20
+    private static let knownNotificationAppsKey = "knownNotificationAppsV1"
+    private static let mutedNotificationAppsKey = "mutedNotificationAppsV1"
     @Published var status = "Starting"
     @Published var offer: String?
     @Published var manualRoute: String?
     @Published var paired = false
     @Published var connected = false
+    @Published private(set) var connecting = false
+    @Published private(set) var pinging = false
+    @Published private(set) var pingLatencyMs: Int?
+    private var pingResetWorkItem: DispatchWorkItem?
     @Published private(set) var connectedGalaxyM34 = false
     @Published private(set) var phoneName: String?
     @Published private(set) var usbLink = false
@@ -104,7 +140,16 @@ final class MacModel: ObservableObject {
     @Published private(set) var pendingDnd: Bool?
     @Published private(set) var dndMessage: String?
     private var dndTimeout: DispatchWorkItem?
+    @Published private(set) var pendingSoundMode: String?
+    @Published private(set) var soundMessage: String?
+    private var soundTimeout: DispatchWorkItem?
     @Published private(set) var phoneAlerts: [PhoneAlert] = []
+    @Published private(set) var knownNotificationApps: [String] =
+        (UserDefaults.standard.stringArray(forKey: "knownNotificationAppsV1") ?? []).sorted {
+            $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+        }
+    @Published private(set) var mutedNotificationApps: Set<String> =
+        Set(UserDefaults.standard.stringArray(forKey: "mutedNotificationAppsV1") ?? [])
     @Published private(set) var alertToRestore: PhoneAlert?
     private var dismissedNotifications: [Wire.MirroredNotification] = []
     private var alertUndoTimeout: DispatchWorkItem?
@@ -243,6 +288,11 @@ final class MacModel: ObservableObject {
         case .connected(let value, let galaxyM34, let name):
             connectedGalaxyM34 = value && galaxyM34
             connected = value
+            if !value {
+                pingResetWorkItem?.cancel()
+                pinging = false
+                pingLatencyMs = nil
+            }
             if value {
                 phoneName = name ?? (galaxyM34 ? "Galaxy M34 5G" : nil)
                 if UserDefaults.standard.object(forKey: "clipboardEnabledV1") == nil {
@@ -275,6 +325,9 @@ final class MacModel: ObservableObject {
             if value == nil || (pendingDnd != nil && pendingDnd == value?.dndEnabled) {
                 finishDnd()
             }
+            if value == nil || (pendingSoundMode != nil && pendingSoundMode == value?.soundMode) {
+                finishSoundMode()
+            }
         case .dndResult(let result):
             if pendingDnd != nil {
                 if result == "denied" {
@@ -282,6 +335,17 @@ final class MacModel: ObservableObject {
                 } else if result == "failed" {
                     finishDnd("Couldn’t change Do Not Disturb on the phone.")
                 }
+            }
+        case .soundResult(let result):
+            if result == "denied" {
+                finishSoundMode("Allow Do Not Disturb access in Continuity on your phone for Mute.")
+            } else if result == "failed" {
+                finishSoundMode("Couldn’t change sound mode on the phone.")
+            } else if let current = phoneState {
+                phoneState = current.withSoundMode(result)
+                finishSoundMode()
+            } else {
+                finishSoundMode()
             }
         case .notificationsEnabled(let enabled):
             notificationsEnabled = enabled
@@ -291,7 +355,10 @@ final class MacModel: ObservableObject {
                 clearAlertUndo()
             }
         case .notification(let notification):
-            guard showsPhoneAlerts, !dismissedNotifications.contains(notification) else { return }
+            recordNotificationApp(notification.app)
+            guard showsPhoneAlerts,
+                  !mutedNotificationApps.contains(notification.app),
+                  !dismissedNotifications.contains(notification) else { return }
             dismissedNotifications.removeAll { $0.id == notification.id }
             if alertToRestore?.id == notification.id { clearAlertUndo() }
             if !phoneAlerts.contains(where: { $0.notification == notification }) {
@@ -401,6 +468,31 @@ final class MacModel: ObservableObject {
         dndMessage = message
     }
 
+    func cycleSoundMode() {
+        guard connected, let current = phoneState?.soundMode, let server, pendingSoundMode == nil else { return }
+        let next: String
+        switch current {
+        case "sound": next = "vibrate"
+        case "vibrate": next = "mute"
+        default: next = "sound"
+        }
+        pendingSoundMode = next
+        soundMessage = nil
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishSoundMode("Android hasn’t confirmed the sound mode change.")
+        }
+        soundTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7, execute: timeout)
+        server.setPhoneSoundMode(next)
+    }
+
+    private func finishSoundMode(_ message: String? = nil) {
+        soundTimeout?.cancel()
+        soundTimeout = nil
+        pendingSoundMode = nil
+        soundMessage = message
+    }
+
     private func updateClipboardWatcher() {
         clipboardWatcher?.invalidate()
         clipboardWatcher = nil
@@ -473,6 +565,36 @@ final class MacModel: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: "showsPhoneAlertsV1")
         desktopNotifications.setEnabled(enabled && notificationsEnabled)
         if !enabled { clearAlertUndo() }
+    }
+
+    func isNotificationAppEnabled(_ app: String) -> Bool {
+        !mutedNotificationApps.contains(app)
+    }
+
+    func setNotificationApp(_ app: String, enabled: Bool) {
+        if enabled {
+            mutedNotificationApps.remove(app)
+        } else {
+            mutedNotificationApps.insert(app)
+        }
+        UserDefaults.standard.set(Array(mutedNotificationApps).sorted(), forKey: Self.mutedNotificationAppsKey)
+    }
+
+    func setAllNotificationApps(enabled: Bool) {
+        if enabled {
+            mutedNotificationApps.removeAll()
+        } else {
+            mutedNotificationApps = Set(knownNotificationApps)
+        }
+        UserDefaults.standard.set(Array(mutedNotificationApps).sorted(), forKey: Self.mutedNotificationAppsKey)
+    }
+
+    private func recordNotificationApp(_ app: String) {
+        let name = app.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !knownNotificationApps.contains(name) else { return }
+        knownNotificationApps.append(name)
+        knownNotificationApps.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        UserDefaults.standard.set(knownNotificationApps, forKey: Self.knownNotificationAppsKey)
     }
 
     func refreshDesktopAlerts() { desktopNotifications.refreshPermission() }
@@ -562,6 +684,36 @@ final class MacModel: ObservableObject {
         fileReceiveError = nil
         fileStatus = nil
         server?.forgetPhone()
+    }
+
+    func reconnect() {
+        guard !connecting, let server else { return }
+        connecting = true
+        status = "Connecting…"
+        server.reconnect { [weak self] in
+            DispatchQueue.main.async {
+                self?.connecting = false
+            }
+        }
+    }
+
+    func measurePing() {
+        guard connected, !pinging, let server else { return }
+        pinging = true
+        pingResetWorkItem?.cancel()
+        server.ping { [weak self] ms in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pinging = false
+                self.pingLatencyMs = ms
+                guard ms != nil else { return }
+                let reset = DispatchWorkItem { [weak self] in
+                    self?.pingLatencyMs = nil
+                }
+                self.pingResetWorkItem = reset
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: reset)
+            }
+        }
     }
 
     func sendDroppedFile(_ url: URL) -> Bool {

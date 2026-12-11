@@ -40,6 +40,7 @@ public final class ContinuityServer {
         case smsSnapshot([Wire.SMS])
         case phoneState(Wire.PhoneState?)
         case dndResult(String)
+        case soundResult(String)
         case notificationsEnabled(Bool)
         case notification(Wire.MirroredNotification)
         case clipboardReceiverReady(Bool)
@@ -91,6 +92,7 @@ public final class ContinuityServer {
         var incoming: IncomingFile?
         var lastReceiveUpdate = Date.distantPast
         var outgoing: OutgoingFile?
+        var ping: (start: UInt64, completion: (Int?) -> Void)?
 
         init(_ connection: NWConnection) { self.connection = connection }
     }
@@ -164,6 +166,20 @@ public final class ContinuityServer {
         sessions.values.forEach { $0.connection.cancel() }
     }
 
+    public func ping(completion: @escaping (Int?) -> Void) {
+        queue.async { [weak self] in
+            guard let self, let session = self.active else {
+                completion(nil)
+                return
+            }
+            if let previous = session.ping?.completion {
+                previous(nil)
+            }
+            session.ping = (DispatchTime.now().uptimeNanoseconds, completion)
+            self.send(Wire.Message("ping"), to: session)
+        }
+    }
+
     public func openPairing() {
         queue.async { [weak self] in
             guard let self, self.pairing.peerPin == nil else { return }
@@ -174,6 +190,32 @@ public final class ContinuityServer {
                                            port: self.listener?.port?.rawValue)))
             } catch {
                 self.emit(.status("Could not generate a pairing code."))
+            }
+        }
+    }
+
+    /// Triggers Keychain authorization for the TLS key (if needed) and restarts
+    /// the local listener so Bonjour re-advertises immediately.
+    public func reconnect(completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                completion?()
+                return
+            }
+            _ = self.identity.unlockKey()
+            self.queue.async { [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                if let active = self.active {
+                    self.send(Wire.Message("pong"), to: active)
+                }
+                self.listener?.cancel()
+                self.listener = nil
+                self.emit(.status("Searching for your phone…"))
+                self.startListener()
+                completion?()
             }
         }
     }
@@ -309,6 +351,17 @@ public final class ContinuityServer {
                 return
             }
             self.send(Wire.Message("dnd-set", text: enabled ? "on" : "off"), to: session)
+        }
+    }
+
+    public func setPhoneSoundMode(_ mode: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let session = self.active, session.deviceControls else {
+                self.emit(.soundResult("failed"))
+                return
+            }
+            self.send(Wire.Message("sound-set", text: mode), to: session)
         }
     }
 
@@ -460,6 +513,10 @@ public final class ContinuityServer {
 
             let tcp = NWProtocolTCP.Options()
             tcp.noDelay = true
+            tcp.enableKeepalive = true
+            tcp.keepaliveIdle = 5
+            tcp.keepaliveInterval = 2
+            tcp.keepaliveCount = 3
             let parameters = NWParameters(tls: tls, tcp: tcp)
             parameters.includePeerToPeer = false
             let storedPort = UInt16(exactly: defaults.integer(forKey: portKey)) ?? 0
@@ -516,6 +573,10 @@ public final class ContinuityServer {
                 break
             }
         }
+        connection.viabilityUpdateHandler = { [weak self, weak session] viable in
+            guard let self, let session, self.contains(session), !viable else { return }
+            self.close(session)
+        }
         connection.start(queue: queue)
     }
 
@@ -541,7 +602,7 @@ public final class ContinuityServer {
                     accepted = false
                 }
                 if accepted, self.contains(session) {
-                    session.deadline = Date().addingTimeInterval(45)
+                    session.deadline = Date().addingTimeInterval(20)
                     self.read(session)
                 } else {
                     self.close(session)
@@ -625,6 +686,12 @@ public final class ContinuityServer {
         switch message.type {
         case "ping":
             send(Wire.Message("pong"), to: session)
+        case "pong":
+            if let pending = session.ping {
+                session.ping = nil
+                let elapsedMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - pending.start) / 1_000_000))
+                pending.completion(elapsedMs)
+            }
         case "text":
             if let text = message.text { emit(.text(text)) }
         case "mirror-status":
@@ -685,6 +752,9 @@ public final class ContinuityServer {
         case "dnd-result":
             guard active === session, session.deviceControls, let result = message.text else { return false }
             emit(.dndResult(result))
+        case "sound-result":
+            guard active === session, session.deviceControls, let result = message.text else { return false }
+            emit(.soundResult(result))
         case "notification-state":
             guard active === session, session.notificationsSupported, let enabled = message.notifications else { return false }
             session.notificationsEnabled = enabled
@@ -898,6 +968,8 @@ public final class ContinuityServer {
     private func close(_ session: Session) {
         guard sessions.removeValue(forKey: ObjectIdentifier(session)) != nil else { return }
         session.connection.cancel()
+        session.ping?.completion(nil)
+        session.ping = nil
         for completion in session.photoRequests.values { completion(nil) }
         session.photoRequests.removeAll()
         if let incoming = session.incoming, session.videoPreview?.id != incoming.id { emit(.receiveProgress(nil)) }

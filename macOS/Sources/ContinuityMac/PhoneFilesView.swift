@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 final class PhoneFilesPresentation: ObservableObject {
@@ -20,6 +21,42 @@ private final class PhoneFilesModel: ObservableObject {
     @Published private(set) var choosingDestination = false
 
     var busy: Bool { activity != nil || choosingDestination }
+    private var thumbnails: [String: CGImage] = [:]
+    private let thumbnailQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "Continuity.PhoneFileThumbnails"
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .utility
+        return queue
+    }()
+
+    func cachedThumbnail(for path: [String]) -> CGImage? {
+        thumbnails[path.joined(separator: "/")]
+    }
+
+    func loadThumbnail(for path: [String], on device: USBPhoneStorage.Device, completion: @escaping (CGImage?) -> Void) {
+        let key = path.joined(separator: "/")
+        if let cached = thumbnails[key] {
+            completion(cached)
+            return
+        }
+        thumbnailQueue.addOperation {
+            let image: CGImage? = autoreleasepool {
+                guard let storage = try? USBPhoneStorage(),
+                      let info = try? storage.fileInfo(path, on: device),
+                      info.size > 0, info.size <= 16 * 1024 * 1024,
+                      let data = try? storage.previewData(path, on: device, size: info.size),
+                      !data.isEmpty else { return nil }
+                return galleryPreviewImage(data, maxDimension: 64)
+            }
+            DispatchQueue.main.async { [weak self] in
+                if let image {
+                    self?.thumbnails[key] = image
+                }
+                completion(image)
+            }
+        }
+    }
 
     func refresh() {
         load(folder?.path ?? [], discover: true)
@@ -201,19 +238,14 @@ struct PhoneFilesView: View {
                             }
                             .buttonStyle(.plain)
                         } else {
-                            HStack(spacing: 12) {
-                                GoogleIconBadge(systemImage: "doc.fill", tone: .neutral, size: 32, iconSize: 14, circular: false)
-                                Text(entry.name)
-                                    .font(.subheadline)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer()
-                                Button("Copy to Mac…") { model.chooseDestination(for: entry) }
-                                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
-                                    .accessibilityLabel("Copy \(entry.name) to Mac")
+                            PhoneFileRow(
+                                entry: entry,
+                                path: folder.path + [entry.name],
+                                device: folder.device,
+                                model: model
+                            ) {
+                                model.chooseDestination(for: entry)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
                         }
                     }
                 }
@@ -225,6 +257,84 @@ struct PhoneFilesView: View {
                 .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .googleCard(cornerRadius: 16)
+        }
+    }
+}
+
+private final class PhoneFileRowState: ObservableObject {
+    @Published var isHovered = false
+    @Published var thumbnail: CGImage?
+}
+
+private struct PhoneFileRow: View {
+    let entry: USBPhoneStorage.Entry
+    let path: [String]
+    let device: USBPhoneStorage.Device
+    let model: PhoneFilesModel
+    let onCopy: () -> Void
+    @StateObject private var state = PhoneFileRowState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var fileExtension: String {
+        URL(fileURLWithPath: entry.name).pathExtension.lowercased()
+    }
+
+    private var isImage: Bool {
+        ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tiff"].contains(fileExtension)
+    }
+
+    private var isVideo: Bool {
+        ["mp4", "mov", "mkv", "webm", "m4v", "3gp"].contains(fileExtension)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let thumbnail = state.thumbnail ?? model.cachedThumbnail(for: path) {
+                Image(decorative: thumbnail, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 32, height: 32)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                GoogleIconBadge(
+                    systemImage: isVideo ? "play.rectangle.fill" : isImage ? "photo.fill" : "doc.fill",
+                    tone: .neutral,
+                    size: 32,
+                    iconSize: 14,
+                    circular: false
+                )
+            }
+            Text(entry.name)
+                .font(.subheadline)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            if state.isHovered {
+                Button(action: onCopy) {
+                    Label("Copy", systemImage: "arrow.down.to.line")
+                }
+                .buttonStyle(GooglePillButtonStyle(role: .outlined, compact: true))
+                .help("Copy \(entry.name) to Mac")
+                .accessibilityLabel("Copy \(entry.name) to Mac")
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(state.isHovered ? GoogleTheme.surfaceTonal(for: colorScheme).opacity(0.45) : .clear)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            state.isHovered = hovering
+        }
+        .task(id: "\(device.serial):\(path.joined(separator: "/"))") {
+            guard isImage else { return }
+            if let cached = model.cachedThumbnail(for: path) {
+                state.thumbnail = cached
+                return
+            }
+            model.loadThumbnail(for: path, on: device) { image in
+                state.thumbnail = image
+            }
         }
     }
 }

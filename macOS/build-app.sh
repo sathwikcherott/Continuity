@@ -35,6 +35,7 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/R
 cp -X Info.plist "$bundle/Contents/Info.plist"
 cp -X "$binary_dir/ContinuityMac" "$bundle/Contents/MacOS/"
 cp -X Resources/GalaxyM34.png "$bundle/Contents/Resources/"
+cp -X Resources/AppIcon.icns "$bundle/Contents/Resources/"
 sh NativeMirror/build-client.sh "$mirror_version" "$mirror_cache" "$bundle/Contents/Helpers/scrcpy"
 cp -X "$mirror_files/scrcpy-server" "$mirror_files/scrcpy.png" "$mirror_files/disconnected.png" \
     "$mirror_files/LICENSE" "$bundle/Contents/Resources/Mirroring/"

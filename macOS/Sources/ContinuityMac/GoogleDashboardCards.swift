@@ -2,16 +2,25 @@ import AppKit
 import ContinuityCore
 import SwiftUI
 
+private final class NotificationFilterState: ObservableObject {
+    @Published var showingAppFilter = false
+}
+
 struct PhoneNotificationsCard: View {
     let showsPhoneAlerts: Bool
     let desktopPermission: DesktopPhoneNotifications.Permission
     let connected: Bool
     let enabled: Bool
     let alerts: [PhoneAlert]
+    let knownApps: [String]
+    let isAppEnabled: (String) -> Bool
+    let setAppEnabled: (String, Bool) -> Void
+    let setAllAppsEnabled: (Bool) -> Void
     let canUndoDismissal: Bool
     let dismiss: (PhoneAlert) -> Void
     let undoDismissal: () -> Void
     let copy: (String) -> Void
+    @StateObject private var filterState = NotificationFilterState()
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -30,6 +39,23 @@ struct PhoneNotificationsCard: View {
                 Spacer()
                 if enabled && connected && showsPhoneAlerts {
                     GoogleStatusPill(text: "Live", tone: .connected)
+                }
+                Button {
+                    filterState.showingAppFilter.toggle()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                .help("Choose which phone apps can send notifications")
+                .accessibilityLabel("Notification app filter")
+                .popover(isPresented: $filterState.showingAppFilter, arrowEdge: .bottom) {
+                    NotificationAppFilterPopover(
+                        knownApps: knownApps,
+                        isAppEnabled: isAppEnabled,
+                        setAppEnabled: setAppEnabled,
+                        setAllAppsEnabled: setAllAppsEnabled
+                    )
                 }
             }
 
@@ -142,6 +168,62 @@ private final class NotificationSwipeState: ObservableObject {
     @Published var translation: CGFloat = 0
     @Published var copyRevealed = false
     @Published var hovered = false
+}
+
+private struct NotificationAppFilterPopover: View {
+    let knownApps: [String]
+    let isAppEnabled: (String) -> Bool
+    let setAppEnabled: (String, Bool) -> Void
+    let setAllAppsEnabled: (Bool) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Allowed phone apps")
+                    .font(.headline)
+                Spacer()
+                if !knownApps.isEmpty {
+                    Button("All on") { setAllAppsEnabled(true) }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GoogleTheme.primary(for: colorScheme))
+                    Text("·")
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                    Button("Mute all") { setAllAppsEnabled(false) }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
+            }
+            if knownApps.isEmpty {
+                Text("Apps will appear here automatically once they send a notification.")
+                    .font(.subheadline)
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(knownApps, id: \.self) { app in
+                            Toggle(isOn: Binding(
+                                get: { isAppEnabled(app) },
+                                set: { setAppEnabled(app, $0) }
+                            )) {
+                                Text(app)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                            }
+                            .toggleStyle(.switch)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
 }
 
 private struct PhoneNotificationRow: View {
@@ -634,52 +716,6 @@ struct ClipboardCard: View {
         }
         .padding(22)
         .googleCard()
-    }
-}
-
-struct ActivityCard: View {
-    @ObservedObject var model: MacModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Latest activity")
-                .font(.headline)
-            if let error = model.fileReceiveError {
-                ActivityRow(icon: "exclamationmark.triangle.fill", tone: .error, title: "File transfer needs attention", detail: error)
-            } else if let name = model.receivedFile {
-                ActivityRow(icon: "arrow.down.doc.fill", tone: .connected, title: "Received \(name)", detail: "Saved to Downloads / Continuity")
-            } else if let received = model.received {
-                ActivityRow(icon: "text.bubble.fill", tone: .primary, title: "Message received", detail: received)
-            } else {
-                ActivityRow(icon: "shield.checkered", tone: .primary, title: "Ready for a private transfer", detail: "Pairing and transfer stay on your local network.")
-            }
-        }
-        .padding(22)
-        .googleCard()
-    }
-}
-
-private struct ActivityRow: View {
-    let icon: String
-    let tone: GoogleTone
-    let title: String
-    let detail: String
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            GoogleIconBadge(systemImage: icon, tone: tone, size: 36, iconSize: 15, circular: true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                    .lineLimit(3)
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 

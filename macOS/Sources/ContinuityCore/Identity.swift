@@ -41,6 +41,22 @@ public struct MacIdentity {
         return Self(identity: identity, pin: Wire.pin(certificate))
     }
 
+    /// Signs a small probe payload with the stored private key so macOS Keychain
+    /// prompts for access immediately if this build's signature is not yet trusted.
+    @discardableResult
+    public func unlockKey() -> Bool {
+        var privateKey: SecKey?
+        guard SecIdentityCopyPrivateKey(identity, &privateKey) == errSecSuccess,
+              let key = privateKey else { return false }
+        var failure: Unmanaged<CFError>?
+        let probe = Data("continuity-keychain-probe".utf8) as CFData
+        guard SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, probe, &failure) != nil else {
+            _ = failure?.takeRetainedValue()
+            return false
+        }
+        return true
+    }
+
     static func makeKey(permanentTag: Data? = nil) throws -> SecKey {
         var options: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,

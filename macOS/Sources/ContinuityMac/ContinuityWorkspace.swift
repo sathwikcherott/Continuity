@@ -1,5 +1,6 @@
 import AppKit
 import ContinuityCore
+import ServiceManagement
 import SwiftUI
 
 private final class WorkspaceState: ObservableObject {
@@ -11,8 +12,8 @@ private final class WorkspaceState: ObservableObject {
     @Published var selection: [Data] = []
     @Published var photoPreview: PhotoPreviewSelection<Data>?
     @Published var multipleSelection = false
-    @Published var largeThumbnails = false
     @Published var fileDragIsTargeted = false
+    @Published var galleryColumns = 1
 
     func open(_ album: PhoneAlbum) {
         self.album = album
@@ -21,7 +22,7 @@ private final class WorkspaceState: ObservableObject {
     }
 
     func select(_ photo: PhonePhoto) {
-        if !multipleSelection {
+        if !multipleSelection && !NSEvent.modifierFlags.contains(.command) {
             selection = [photo.id]
         } else if let index = selection.firstIndex(of: photo.id) {
             selection.remove(at: index)
@@ -45,7 +46,7 @@ private enum WorkspacePage: String, CaseIterable, Identifiable {
     case messages = "Messages"
     case clipboard = "Clipboard"
     case contacts = "Contacts"
-    case mirror = "Mirror"
+    case mirror = "Screen Share"
     case notifications = "Notifications"
     case settings = "Settings"
 
@@ -69,6 +70,7 @@ struct ContinuityWorkspace: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("droppedFileProgressLocation") private var droppedFileProgressLocation: DroppedFileProgressLocation = .dashboard
+    @AppStorage("largePhotoThumbnailsV1") private var largeThumbnails = false
     @ObservedObject var model: MacModel
     @StateObject private var state = WorkspaceState()
     @ObservedObject var phoneGallery: PhoneGallery
@@ -90,6 +92,26 @@ struct ContinuityWorkspace: View {
     private var selectedPhoto: PhonePhoto? { photos.first { $0.id == state.selection.last } }
     private var wirelessDndAvailable: Bool {
         model.phoneState?.dndAllowed == true && model.phoneState?.dndEnabled != nil
+    }
+    private var displayedSoundMode: String? {
+        model.pendingSoundMode ?? model.phoneState?.soundMode
+    }
+    private var soundModeIcon: String {
+        switch displayedSoundMode {
+        case "sound": return "speaker.wave.2.fill"
+        case "vibrate": return "iphone.radiowaves.left.and.right"
+        case "mute": return "speaker.slash.fill"
+        default: return "speaker.wave.2"
+        }
+    }
+    private var soundModeHelp: String {
+        if !model.connected { return "Connect your phone to change sound mode" }
+        switch displayedSoundMode {
+        case "sound": return "Sound mode: Sound · Click to switch to Vibrate"
+        case "vibrate": return "Sound mode: Vibrate · Click to switch to Mute"
+        case "mute": return "Sound mode: Mute · Click to switch to Sound"
+        default: return "Update Continuity on your phone to control sound mode"
+        }
     }
     private var dndEnabled: Bool? {
         wirelessDndAvailable ? model.phoneState?.dndEnabled : usbPhone.enabled ?? model.phoneState?.dndEnabled
@@ -242,6 +264,47 @@ struct ContinuityWorkspace: View {
                 )
                 .help(model.status)
                 batteryLabel
+                if model.connected {
+                    Button {
+                        model.measurePing()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.pinging {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "waveform.path.ecg")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(model.pinging ? "Pinging…" : model.pingLatencyMs.map { "\($0) ms" } ?? "Ping")
+                                .contentTransition(.opacity)
+                                .animation(.easeInOut(duration: 0.35), value: model.pingLatencyMs)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                    .disabled(model.pinging)
+                    .help("Measure round-trip latency to your phone")
+                } else {
+                    Button {
+                        model.reconnect()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.connecting {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(model.connecting ? "Connecting…" : "Connect")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(GooglePillButtonStyle(role: .filled, compact: true))
+                    .disabled(model.connecting)
+                    .help("Prompt for Keychain access if needed and refresh the connection search")
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -287,12 +350,14 @@ struct ContinuityWorkspace: View {
                     }
 
                     quickToggleTile(
-                        title: "Remote camera",
-                        icon: "camera.fill",
-                        active: false,
-                        help: "Remote camera · Preview only"
+                        title: "Phone sound mode",
+                        icon: soundModeIcon,
+                        active: displayedSoundMode == "sound" || displayedSoundMode == "vibrate",
+                        disabled: !model.connected || model.phoneState?.soundMode == nil || model.pendingSoundMode != nil,
+                        accessibilityValue: displayedSoundMode?.capitalized ?? "Unavailable",
+                        help: soundModeHelp
                     ) {
-                        showPlaceholder("Remote camera")
+                        model.cycleSoundMode()
                     }
                 }
 
@@ -302,7 +367,7 @@ struct ContinuityWorkspace: View {
                         .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                         .padding(.horizontal, 4)
                 }
-                if let message = model.dndMessage ?? usbPhone.message {
+                if let message = model.soundMessage ?? model.dndMessage ?? usbPhone.message {
                     Text(message)
                         .font(.caption)
                         .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
@@ -488,23 +553,23 @@ struct ContinuityWorkspace: View {
                 HStack(spacing: 8) {
                     HStack(spacing: 2) {
                         Button("Smaller thumbnails", systemImage: "minus.magnifyingglass") {
-                            state.largeThumbnails = false
+                            largeThumbnails = false
                         }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
                         .frame(width: 30, height: 28)
-                        .disabled(!state.largeThumbnails)
+                        .disabled(!largeThumbnails)
                         .help("Smaller thumbnails")
 
                         Divider().frame(height: 16)
 
                         Button("Larger thumbnails", systemImage: "plus.magnifyingglass") {
-                            state.largeThumbnails = true
+                            largeThumbnails = true
                         }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
                         .frame(width: 30, height: 28)
-                        .disabled(state.largeThumbnails)
+                        .disabled(largeThumbnails)
                         .help("Larger thumbnails")
                     }
                     .padding(.horizontal, 4)
@@ -558,7 +623,7 @@ struct ContinuityWorkspace: View {
             dashboard
         case .photos:
             if usesWirelessGallery {
-                WirelessPhotoGallery(model: model, largeThumbnails: state.largeThumbnails)
+                WirelessPhotoGallery(model: model, largeThumbnails: largeThumbnails)
             } else {
                 gallery
                     .onAppear { phoneGallery.loadIfNeeded(state.album) }
@@ -581,7 +646,6 @@ struct ContinuityWorkspace: View {
                     workspaceDropZone
                     if model.paired {
                         TransferCard(model: model)
-                        ActivityCard(model: model)
                     } else {
                         PairingDashboard(model: model)
                     }
@@ -595,6 +659,10 @@ struct ContinuityWorkspace: View {
                 showsPhoneAlerts: model.showsPhoneAlerts, desktopPermission: model.desktopAlertPermission,
                 connected: model.connected,
                 enabled: model.notificationsEnabled, alerts: model.phoneAlerts,
+                knownApps: model.knownNotificationApps,
+                isAppEnabled: model.isNotificationAppEnabled,
+                setAppEnabled: model.setNotificationApp,
+                setAllAppsEnabled: model.setAllNotificationApps,
                 canUndoDismissal: model.alertToRestore != nil, dismiss: model.dismissNotification,
                 undoDismissal: model.undoNotificationDismissal, copy: model.copyNotificationText
             )
@@ -602,22 +670,13 @@ struct ContinuityWorkspace: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if model.paired { DeviceCard(model: model) }
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 10) {
-                            GoogleIconBadge(systemImage: "arrow.left.arrow.right", tone: .primary, size: 36, iconSize: 15, circular: true)
-                            Text("File transfers").font(.headline)
-                        }
-                        Picker("After dropping a file", selection: $droppedFileProgressLocation) {
-                            Text("Show Dashboard progress").tag(DroppedFileProgressLocation.dashboard)
-                            Text("Open Files").tag(DroppedFileProgressLocation.files)
-                        }
-                        .pickerStyle(.inline)
-                    }
-                    .padding(22)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .googleCard()
-                    ClipboardCard(model: model)
+                    SettingsConnectionCard(model: model)
+                    SettingsGeneralCard(
+                        droppedFileProgressLocation: $droppedFileProgressLocation,
+                        largeThumbnails: $largeThumbnails
+                    )
                     FallbackCard(route: model.manualRoute)
+                    SettingsAboutCard()
                 }
                 .padding(.bottom, 8)
             }
@@ -675,18 +734,12 @@ struct ContinuityWorkspace: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                     dashboardLink(
                         .mirror,
-                        title: "Screen Share",
                         subtitle: (mirror.active || model.screenMirror.sharing) ? "Session active" : "Mirror phone screen",
                         tone: (mirror.active || model.screenMirror.sharing) ? .connected : .primary
                     )
                     dashboardLink(
                         .photos,
                         subtitle: "Phone gallery",
-                        tone: .primary
-                    )
-                    dashboardLink(
-                        .notifications,
-                        subtitle: model.phoneAlerts.isEmpty ? "Phone alerts" : "\(model.phoneAlerts.count) active alert\(model.phoneAlerts.count == 1 ? "" : "s")",
                         tone: .primary
                     )
                     dashboardLink(
@@ -697,6 +750,11 @@ struct ContinuityWorkspace: View {
                     dashboardLink(
                         .messages,
                         subtitle: "SMS conversations",
+                        tone: .primary
+                    )
+                    dashboardLink(
+                        .contacts,
+                        subtitle: model.contacts.isEmpty ? "Saved contacts" : "\(model.contacts.count) saved",
                         tone: .primary
                     )
                     dashboardLink(
@@ -850,28 +908,65 @@ struct ContinuityWorkspace: View {
                         .buttonStyle(GooglePillButtonStyle(role: .outlined, compact: true))
                 }
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if photos.isEmpty && !phoneGallery.busy && phoneGallery.message == nil {
-                        if phoneGallery.hasLoaded(state.album) {
-                            Text("No items in this album.")
-                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                                .padding(.vertical, 24)
-                        } else if phoneGallery.device == nil {
-                            Text("Connect your paired phone over USB to load photos.")
-                                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                                .padding(.vertical, 24)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if photos.isEmpty && !phoneGallery.busy && phoneGallery.message == nil {
+                            if phoneGallery.hasLoaded(state.album) {
+                                Text("No items in this album.")
+                                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                    .padding(.vertical, 24)
+                            } else if phoneGallery.device == nil {
+                                Text("Connect your paired phone over USB to load photos.")
+                                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                                    .padding(.vertical, 24)
+                            }
                         }
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: largeThumbnails ? 148 : 104), spacing: 10)],
+                            alignment: .leading,
+                            spacing: 10
+                        ) {
+                            ForEach(photos) { photo in
+                                photoTile(photo).id(photo.id)
+                            }
+                        }
+                        .background(
+                            GeometryReader { geo in
+                                let minWidth: CGFloat = largeThumbnails ? 148 : 104
+                                let cols = max(1, Int((geo.size.width + 10) / (minWidth + 10)))
+                                Color.clear
+                                    .onAppear { state.galleryColumns = cols }
+                                    .onChange(of: cols) { newCols in state.galleryColumns = newCols }
+                            }
+                        )
                     }
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: state.largeThumbnails ? 148 : 104), spacing: 10)],
-                        alignment: .leading,
-                        spacing: 10
-                    ) {
-                        ForEach(photos, content: photoTile)
+                }
+                .onChange(of: state.selection.last) { targetID in
+                    if let targetID {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            scrollProxy.scrollTo(targetID)
+                        }
                     }
                 }
             }
+            .background(
+                GalleryGridKeyMonitor(
+                    isEnabled: state.page == .photos && !usesWirelessGallery && state.photoPreview == nil,
+                    onArrow: { direction in
+                        let currentIndex = state.selection.last.flatMap { id in photos.firstIndex { $0.id == id } }
+                        guard let nextIndex = galleryMoveIndex(current: currentIndex, count: photos.count, columns: state.galleryColumns, direction: direction) else { return }
+                        let target = photos[nextIndex]
+                        state.selection = [target.id]
+                        target.loadPreview(on: phoneGallery.device, includeThumbnail: false)
+                    },
+                    onOpen: {
+                        if let selectedPhoto {
+                            state.photoPreview = PhotoPreviewSelection(id: selectedPhoto.id)
+                        }
+                    }
+                )
+            )
             if let activity = phoneGallery.activity {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -939,33 +1034,64 @@ struct ContinuityWorkspace: View {
     private func photoTile(_ photo: PhonePhoto) -> some View {
         let selected = state.selection.contains(photo.id)
         let server = model.usbLink && model.wirelessPhotoAccess == .allowed ? model.server : nil
-        return Button {
-            state.select(photo)
-            photo.loadPreview(on: phoneGallery.device, includeThumbnail: false)
-        } label: {
-            GalleryThumbnail(photo: photo, device: phoneGallery.device, background: GoogleTheme.surfaceTonal(for: colorScheme),
-                             server: server, cache: phoneGallery.phonePreviews)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(selected ? GoogleTheme.primary(for: colorScheme) : .clear, lineWidth: 2.5)
+        let actionTargets = selected ? photos.filter { state.selection.contains($0.id) } : [photo]
+        return GalleryThumbnail(photo: photo, device: phoneGallery.device, background: GoogleTheme.surfaceTonal(for: colorScheme),
+                                server: server, cache: phoneGallery.phonePreviews)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(selected ? GoogleTheme.primary(for: colorScheme) : .clear, lineWidth: 2.5)
+            }
+            .overlay(alignment: .topLeading) {
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.white, GoogleTheme.primary(for: colorScheme))
+                        .padding(6)
                 }
-                .overlay(alignment: .topLeading) {
-                    if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(.white, GoogleTheme.primary(for: colorScheme))
-                            .padding(6)
+            }
+            .overlay {
+                PhotoTileInteractionOverlay(
+                    onClick: {
+                        state.select(photo)
+                        photo.loadPreview(on: phoneGallery.device, includeThumbnail: false)
+                    },
+                    onDoubleClick: {
+                        state.photoPreview = PhotoPreviewSelection(id: photo.id)
+                    },
+                    draggedItems: {
+                        let targets = state.selection.contains(photo.id) ? photos.filter { state.selection.contains($0.id) } : [photo]
+                        let device = phoneGallery.device
+                        return targets.map { target in
+                            DraggedPhotoItem(
+                                id: target.id.base64EncodedString(),
+                                name: target.name,
+                                thumbnail: target.thumbnailImage,
+                                loadImage: {
+                                    await target.fullPreview(on: device, using: server) ?? target.thumbnailImage
+                                }
+                            )
+                        }
+                    }
+                )
+            }
+            .contextMenu {
+                Button(actionTargets.count > 1 ? "Copy \(actionTargets.count) Photos" : "Copy", systemImage: "doc.on.doc") {
+                    let device = phoneGallery.device
+                    Task {
+                        var images: [(name: String, image: CGImage)] = []
+                        for target in actionTargets {
+                            if let image = await target.fullPreview(on: device, using: server) ?? target.thumbnailImage {
+                                images.append((name: target.name, image: image))
+                            }
+                        }
+                        PhotoPasteboard.copy(images)
                     }
                 }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(photo.name)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-        .simultaneousGesture(TapGesture(count: 2).onEnded {
-            state.photoPreview = PhotoPreviewSelection(id: photo.id)
-        })
-        .help(photo.name)
+            }
+            .accessibilityLabel(photo.name)
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
+            .help(photo.name)
     }
 
     private func showPlaceholder(_ title: String) {
@@ -1118,5 +1244,141 @@ private struct GalleryPhotoMetadata: View {
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SettingsConnectionCard: View {
+    @ObservedObject var model: MacModel
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                GoogleIconBadge(
+                    systemImage: "antenna.radiowaves.left.and.right",
+                    tone: model.connected ? .connected : .primary,
+                    size: 36,
+                    iconSize: 15,
+                    circular: true
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connection & Latency").font(.headline)
+                    Text(model.status)
+                        .font(.caption)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
+                Spacer()
+                GoogleStatusPill(
+                    text: model.connected ? (model.usbLink ? "USB connected" : "LAN connected") : model.paired ? "Waiting" : "Disconnected",
+                    tone: model.connected ? .connected : (model.paired ? .warning : .neutral)
+                )
+            }
+            HStack(spacing: 10) {
+                Button {
+                    model.reconnect()
+                } label: {
+                    Label(model.connecting ? "Refreshing…" : "Refresh connection", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                .disabled(model.connecting)
+
+                if model.connected {
+                    Button {
+                        model.measurePing()
+                    } label: {
+                        Label(
+                            model.pinging ? "Pinging…" : model.pingLatencyMs.map { "\($0) ms" } ?? "Ping",
+                            systemImage: "waveform.path.ecg"
+                        )
+                    }
+                    .buttonStyle(GooglePillButtonStyle(role: .outlined, compact: true))
+                    .disabled(model.pinging)
+                }
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .googleCard()
+    }
+}
+
+private final class LaunchAtLoginController: ObservableObject {
+    @Published var enabled = SMAppService.mainApp.status == .enabled
+    @Published var error: String?
+
+    func setEnabled(_ newValue: Bool) {
+        error = nil
+        do {
+            if newValue {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            enabled = SMAppService.mainApp.status == .enabled
+        } catch {
+            enabled = SMAppService.mainApp.status == .enabled
+            self.error = "Couldn’t update Launch at Login."
+        }
+    }
+}
+
+private struct SettingsGeneralCard: View {
+    @Binding var droppedFileProgressLocation: DroppedFileProgressLocation
+    @Binding var largeThumbnails: Bool
+    @StateObject private var login = LaunchAtLoginController()
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                GoogleIconBadge(systemImage: "slider.horizontal.3", tone: .primary, size: 36, iconSize: 15, circular: true)
+                Text("General & Transfers").font(.headline)
+            }
+            Toggle("Launch Continuity at login", isOn: Binding(
+                get: { login.enabled },
+                set: { login.setEnabled($0) }
+            ))
+            if let error = login.error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(GoogleTheme.foreground(.error, for: colorScheme))
+            }
+            Toggle("Use larger photo thumbnails", isOn: $largeThumbnails)
+            Divider().opacity(0.5)
+            Picker("After dropping a file", selection: $droppedFileProgressLocation) {
+                Text("Show Dashboard progress").tag(DroppedFileProgressLocation.dashboard)
+                Text("Open Files").tag(DroppedFileProgressLocation.files)
+            }
+            .pickerStyle(.inline)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .googleCard()
+    }
+}
+
+private struct SettingsAboutCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "Version \(short) (\(build))"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            GoogleIconBadge(systemImage: "laptopcomputer.and.iphone", tone: .neutral, size: 36, iconSize: 15, circular: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Continuity").font(.headline)
+                Text("\(versionText) · Saved files go to ~/Downloads/Continuity")
+                    .font(.caption)
+                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .googleCard()
     }
 }

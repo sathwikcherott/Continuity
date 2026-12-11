@@ -1,3 +1,4 @@
+import AppKit
 import ContinuityCore
 import SwiftUI
 
@@ -190,32 +191,73 @@ struct PhoneContactsView: View {
                             if index > 0 {
                                 Divider().opacity(0.55)
                             }
-                            HStack(alignment: .top, spacing: 14) {
-                                GoogleMonogramAvatar(name: contact.displayName, size: 38)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(contact.displayName)
-                                        .font(.headline)
-                                    ForEach(contact.phones.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { phone in
-                                        Label(phone, systemImage: "phone")
-                                            .font(.subheadline)
-                                            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                                    }
-                                    ForEach(contact.emails.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { email in
-                                        Label(email, systemImage: "envelope")
-                                            .font(.subheadline)
-                                            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                                    }
-                                }
-                                .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 13)
+                            ContactRow(contact: contact)
                         }
                     }
                 }
                 .googleCard()
             }
+        }
+    }
+}
+
+private final class ContactRowState: ObservableObject {
+    @Published var isHovered = false
+    @Published var copied = false
+}
+
+private struct ContactRow: View {
+    let contact: Wire.Contact
+    @StateObject private var state = ContactRowState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var phoneNumber: String? {
+        contact.phones.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            GoogleMonogramAvatar(name: contact.displayName, size: 38)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(contact.displayName)
+                    .font(.headline)
+                ForEach(contact.phones.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { phone in
+                    Label(phone, systemImage: "phone")
+                        .font(.subheadline)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
+                ForEach(contact.emails.filter { contact.hasName || $0 != contact.displayName }, id: \.self) { email in
+                    Label(email, systemImage: "envelope")
+                        .font(.subheadline)
+                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                }
+            }
+            .textSelection(.enabled)
+
+            Spacer(minLength: 8)
+
+            if let phoneNumber, state.isHovered || state.copied {
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(phoneNumber, forType: .string)
+                    state.copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        state.copied = false
+                    }
+                } label: {
+                    Label(state.copied ? "Copied" : "Copy", systemImage: state.copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                .help("Copy \(phoneNumber)")
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            state.isHovered = hovering
         }
     }
 }

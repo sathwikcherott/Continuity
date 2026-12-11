@@ -79,7 +79,8 @@ internal object Wire {
 
     data class PhoneState(
         val batteryLevel: Int?, val usbPowered: Boolean, val charging: Boolean,
-        val batteryFull: Boolean, val dndEnabled: Boolean?, val dndAllowed: Boolean
+        val batteryFull: Boolean, val dndEnabled: Boolean?, val dndAllowed: Boolean,
+        val soundMode: String? = null
     )
 
     data class Message(
@@ -161,6 +162,8 @@ internal object Wire {
                 token == null && text == null
             "dnd-set" -> token == null && (text == "on" || text == "off")
             "dnd-result" -> token == null && text in setOf("on", "off", "denied", "failed")
+            "sound-set" -> token == null && text in setOf("sound", "vibrate", "mute")
+            "sound-result" -> token == null && text in setOf("sound", "vibrate", "mute", "denied", "failed")
             "notification-state" -> notifications != null && token == null && text == null
             "notification" -> notification?.valid() == true && token == null && text == null
             "clipboard-state" -> clipboard != null && token == null && text == null && files == null && fileCancel == null
@@ -259,7 +262,8 @@ internal object Wire {
             PhoneState(level, state.boolean("usbPowered") ?: throw IOException("Missing USB power state"),
                 state.boolean("charging") ?: throw IOException("Missing charge state"),
                 state.boolean("batteryFull") ?: throw IOException("Missing full state"),
-                state.boolean("dndEnabled"), state.boolean("dndAllowed") ?: throw IOException("Missing DND permission"))
+                state.boolean("dndEnabled"), state.boolean("dndAllowed") ?: throw IOException("Missing DND permission"),
+                state.string("soundMode")?.takeIf { it in setOf("sound", "vibrate", "mute") })
         }
         val contact = json.get("contact")?.takeUnless { it.isJsonNull }?.let {
             if (!it.isJsonObject) throw IOException("Invalid contact")
@@ -318,6 +322,7 @@ internal object Wire {
                     addProperty("batteryFull", state.batteryFull)
                     state.dndEnabled?.let { addProperty("dndEnabled", it) }
                     addProperty("dndAllowed", state.dndAllowed)
+                    state.soundMode?.let { addProperty("soundMode", it) }
                 })
             }
             message.notification?.let { item ->

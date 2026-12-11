@@ -91,8 +91,25 @@ public enum Wire {
         public let batteryFull: Bool
         public let dndEnabled: Bool?
         public let dndAllowed: Bool
+        public let soundMode: String?
 
-        var isValid: Bool { batteryLevel.map { (0...100).contains($0) } ?? true }
+        var isValid: Bool {
+            let validBattery = batteryLevel.map { (0...100).contains($0) } ?? true
+            let validSound = soundMode.map { ["sound", "vibrate", "mute"].contains($0) } ?? true
+            return validBattery && validSound
+        }
+
+        public func withSoundMode(_ soundMode: String?) -> PhoneState {
+            PhoneState(
+                batteryLevel: batteryLevel,
+                usbPowered: usbPowered,
+                charging: charging,
+                batteryFull: batteryFull,
+                dndEnabled: dndEnabled,
+                dndAllowed: dndAllowed,
+                soundMode: soundMode
+            )
+        }
     }
 
     public struct Message: Codable, Equatable {
@@ -240,6 +257,10 @@ public enum Wire {
                 return token == nil && (text == "on" || text == "off")
             case "dnd-result":
                 return token == nil && ["on", "off", "denied", "failed"].contains(text ?? "")
+            case "sound-set":
+                return token == nil && ["sound", "vibrate", "mute"].contains(text ?? "")
+            case "sound-result":
+                return token == nil && ["sound", "vibrate", "mute", "denied", "failed"].contains(text ?? "")
             case "notification-state":
                 return notifications != nil && token == nil && text == nil
             case "notification":

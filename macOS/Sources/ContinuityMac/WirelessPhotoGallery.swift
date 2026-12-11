@@ -10,22 +10,44 @@ enum WirelessPhotoAccess {
 @MainActor
 private final class WirelessPhotoBrowser: ObservableObject {
     @Published var album: PhoneAlbum = .all
-    @Published var selected: RemotePhoto?
+    @Published var selectedIDs: [String] = []
     @Published var photoPreview: PhotoPreviewSelection<String>?
+    @Published var gridColumns = 1
     @Published private(set) var items: [RemotePhoto] = []
     @Published private(set) var next: Int?
     @Published private(set) var loading = false
     @Published private(set) var saving = false
     @Published private(set) var message: String?
 
+    var selected: RemotePhoto? { items.first { $0.id == selectedIDs.last } }
+    var selectedItems: [RemotePhoto] { items.filter { selectedIDs.contains($0.id) } }
+
     let previews = PhonePreviewCache()
     private(set) var revision = 0
+
+    func select(_ item: RemotePhoto) {
+        if NSEvent.modifierFlags.contains(.command) {
+            if let index = selectedIDs.firstIndex(of: item.id) {
+                selectedIDs.remove(at: index)
+            } else {
+                selectedIDs.append(item.id)
+            }
+        } else {
+            selectedIDs = [item.id]
+        }
+    }
+
+    func moveSelection(direction: Int) {
+        let currentIndex = selectedIDs.last.flatMap { id in items.firstIndex { $0.id == id } }
+        guard let nextIndex = galleryMoveIndex(current: currentIndex, count: items.count, columns: gridColumns, direction: direction) else { return }
+        selectedIDs = [items[nextIndex].id]
+    }
 
     func reset() {
         revision += 1
         items = []
         next = nil
-        selected = nil
+        selectedIDs = []
         photoPreview = nil
         message = nil
         loading = false
@@ -76,6 +98,31 @@ private final class WirelessPhotoBrowser: ObservableObject {
         case "denied": message = "This item is no longer available to Continuity on your phone."
         default: message = "Couldn’t request the original. Try again."
         }
+    }
+
+    func copy(_ targets: [RemotePhoto], using server: ContinuityServer?) async {
+        guard !targets.isEmpty else { return }
+        var images: [(name: String, image: CGImage)] = []
+        for target in targets {
+            let full = target.video ? nil : await phonePhotoPreview(target.id, using: server)
+            let fallback: CGImage?
+            if let full {
+                fallback = full
+            } else if let cached = previews.cachedPreview(for: target.id) {
+                fallback = cached
+            } else {
+                fallback = await previews.preview(for: target.id, using: server)
+            }
+            if let image = fallback {
+                images.append((name: target.name, image: image))
+            }
+        }
+        guard !images.isEmpty else {
+            message = "Couldn’t load photo data to copy."
+            return
+        }
+        PhotoPasteboard.copy(images)
+        message = images.count == 1 ? "Copied \(images[0].name) to clipboard." : "Copied \(images.count) photos to clipboard."
     }
 }
 
@@ -195,40 +242,101 @@ struct WirelessPhotoGallery: View {
             }
             .disabled(browser.loading || browser.saving)
 
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: largeThumbnails ? 148 : 104), spacing: 10)], spacing: 10) {
-                    ForEach(browser.items) { item in
-                        Button { browser.selected = item } label: {
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: largeThumbnails ? 148 : 104), spacing: 10)], spacing: 10) {
+                        ForEach(browser.items) { item in
+                            let isSelected = browser.selectedIDs.contains(item.id)
+                            let actionTargets = isSelected ? browser.selectedItems : [item]
                             WirelessPhotoTile(item: item, browser: browser, server: model.server)
+                                .id(item.id)
                                 .overlay {
-                                    if browser.selected?.id == item.id {
+                                    if isSelected {
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .strokeBorder(GoogleTheme.primary(for: colorScheme), lineWidth: 2.5)
                                     }
                                 }
+                                .overlay(alignment: .topLeading) {
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 18))
+                                            .foregroundStyle(.white, GoogleTheme.primary(for: colorScheme))
+                                            .padding(6)
+                                    }
+                                }
+                                .overlay {
+                                    PhotoTileInteractionOverlay(
+                                        onClick: { browser.select(item) },
+                                        onDoubleClick: { browser.photoPreview = PhotoPreviewSelection(id: item.id) },
+                                        draggedItems: {
+                                            let targets = browser.selectedIDs.contains(item.id) ? browser.selectedItems : [item]
+                                            return targets.map { target in
+                                                DraggedPhotoItem(
+                                                    id: target.id,
+                                                    name: target.name,
+                                                    thumbnail: browser.previews.cachedPreview(for: target.id),
+                                                    loadImage: {
+                                                        if !target.video, let full = await phonePhotoPreview(target.id, using: model.server) {
+                                                            return full
+                                                        }
+                                                        return await browser.previews.preview(for: target.id, using: model.server)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    )
+                                }
+                                .contextMenu {
+                                    Button(actionTargets.count > 1 ? "Copy \(actionTargets.count) Photos" : "Copy", systemImage: "doc.on.doc") {
+                                        Task { await browser.copy(actionTargets, using: model.server) }
+                                    }
+                                }
+                                .accessibilityLabel(item.name)
+                                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(item.name)
-                        .accessibilityAddTraits(browser.selected?.id == item.id ? [.isSelected] : [])
-                        .simultaneousGesture(TapGesture(count: 2).onEnded {
-                            browser.photoPreview = PhotoPreviewSelection(id: item.id)
-                        })
+                    }
+                    .background(
+                        GeometryReader { geo in
+                            let minWidth: CGFloat = largeThumbnails ? 148 : 104
+                            let cols = max(1, Int((geo.size.width + 10) / (minWidth + 10)))
+                            Color.clear
+                                .onAppear { browser.gridColumns = cols }
+                                .onChange(of: cols) { newCols in browser.gridColumns = newCols }
+                        }
+                    )
+                    if browser.items.isEmpty && !browser.loading && browser.message == nil {
+                        Text("No accessible items in this album.")
+                            .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+                            .padding(.vertical, 24)
+                    }
+                    if let offset = browser.next {
+                        Button("Load more") {
+                            Task { await browser.load(using: model.server, offset: offset, pages: 5) }
+                        }
+                        .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
+                        .disabled(browser.loading || browser.saving)
+                        .padding(.vertical, 10)
                     }
                 }
-                if browser.items.isEmpty && !browser.loading && browser.message == nil {
-                    Text("No accessible items in this album.")
-                        .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                        .padding(.vertical, 24)
-                }
-                if let offset = browser.next {
-                    Button("Load more") {
-                        Task { await browser.load(using: model.server, offset: offset, pages: 5) }
+                .onChange(of: browser.selectedIDs.last) { targetID in
+                    if let targetID {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            scrollProxy.scrollTo(targetID)
+                        }
                     }
-                    .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
-                    .disabled(browser.loading || browser.saving)
-                    .padding(.vertical, 10)
                 }
             }
+            .background(
+                GalleryGridKeyMonitor(
+                    isEnabled: browser.photoPreview == nil,
+                    onArrow: { browser.moveSelection(direction: $0) },
+                    onOpen: {
+                        if let item = browser.selected {
+                            browser.photoPreview = PhotoPreviewSelection(id: item.id)
+                        }
+                    }
+                )
+            )
             if browser.loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -249,7 +357,10 @@ struct WirelessPhotoGallery: View {
                     .foregroundStyle(GoogleTheme.foreground(.error, for: colorScheme))
             }
             HStack(spacing: 10) {
-                if let item = browser.selected {
+                if browser.selectedItems.count > 1 {
+                    Text("\(browser.selectedItems.count) items selected")
+                        .font(.subheadline.weight(.medium))
+                } else if let item = browser.selected {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: item.name)
                             .font(.subheadline.weight(.medium))
