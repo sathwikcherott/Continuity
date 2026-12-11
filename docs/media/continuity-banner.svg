@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 380" width="1200" height="380" role="img" aria-label="Continuity — Private Android and macOS Companion">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0B1324"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="380" rx="24" fill="url(#bg)"/>
+  <circle cx="1040" cy="70" r="170" fill="#1D4ED8" opacity="0.16"/>
+  <circle cx="140" cy="340" r="140" fill="#0EA5E9" opacity="0.12"/>
+
+  <!-- Squircle App Icon -->
+  <rect x="76" y="88" width="136" height="136" rx="32" fill="url(#card)" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2"/>
+  <g transform="translate(102, 114) scale(0.84)">
+    <path d="M50 8 L88 30 L88 44 L73 53 L52 40 C38 32 24 41 24 56 C24 71 38 80 52 72 L73 59 L88 68 L88 82 L50 104 L12 82 L12 30 Z"
+          fill="none" stroke="#1E293B" stroke-width="6.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M12 46 C26 62, 54 34, 88 44 M12 66 C26 50, 54 78, 88 68"
+          fill="none" stroke="#1E293B" stroke-width="4.5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <text x="244" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="52" font-weight="700" fill="#F8FAFC">Continuity</text>
+  <text x="244" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="400" fill="#CBD5E1">
+    Private, single-phone link between Android and macOS over your local network.
+  </text>
+  <text x="244" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="url(#accent)">
+    Mutual TLS 1.3 · Bonjour Discovery · USB Bridge &amp; Tethering · Zero Cloud
+  </text>
+
+  <!-- Feature Pills -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#E2E8F0">
+    <rect x="76" y="266" width="126" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="139" y="290" text-anchor="middle">File Transfers</text>
+
+    <rect x="214" y="266" width="134" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="281" y="290" text-anchor="middle">Photo Gallery</text>
+
+    <rect x="360" y="266" width="128" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="424" y="290" text-anchor="middle">Screen Share</text>
+
+    <rect x="500" y="266" width="136" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="568" y="290" text-anchor="middle">SMS &amp; Contacts</text>
+
+    <rect x="648" y="266" width="132" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="714" y="290" text-anchor="middle">Notifications</text>
+
+    <rect x="792" y="266" width="136" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="860" y="290" text-anchor="middle">Clipboard Sync</text>
+
+    <rect x="940" y="266" width="184" height="38" rx="19" fill="#1E293B" stroke="#334155"/>
+    <text x="1032" y="290" text-anchor="middle">Sound Mode &amp; DND</text>
+  </g>
+</svg>

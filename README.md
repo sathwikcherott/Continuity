@@ -1,11 +1,27 @@
+![Continuity Banner](docs/media/continuity-banner.svg)
+
 # Continuity
 
-A private, single-phone link between Android and macOS. The first milestone pairs the devices, exchanges test text in both directions, and reconnects when the Mac is rediscovered. Both apps talk directly over the local network.
+A private, single-phone link between Android and macOS. Both apps talk directly over your local network (Wi-Fi/LAN, USB Tethering, or `adb reverse`) using mutual TLS 1.3 with zero cloud servers.
+
+| Feature | Details |
+| --- | --- |
+| **Files & Transfers** | Unlimited streaming file transfers (`~/Downloads/Continuity`), drag-and-drop sending, and USB file browsing with image thumbnails |
+| **Photos & Videos** | Wireless & USB gallery with `Cmd+Click` multi-select, drag-out to Finder/apps, right-click Copy, arrow-key navigation, and click-outside preview |
+| **Messages & Contacts** | SMS conversation viewer/sender and searchable Contacts with one-click hover phone-number copy |
+| **Screen Share** | Wireless screen mirroring or low-latency USB `scrcpy` mirroring |
+| **Notifications** | Live Android notification mirroring with a per-app push filter toggle list |
+| **Device Controls** | Remote **Sound → Vibrate → Mute** ringer toggle, Do Not Disturb toggle, battery/charging status, **Ping** latency check, and Menu Bar quick controls |
+| **Clipboard Sync** | Automatic Mac-to-Android clipboard sharing and on-demand clipboard send |
 
 | App | Requirements | Entry point |
 | --- | --- | --- |
 | Mac | macOS 13+, Swift 6 toolchain for tests | `macOS/Package.swift` |
 | Phone | Android 14+, Android SDK 34 and JDK 17 | `android/settings.gradle` |
+
+## Architecture
+
+![Continuity Local Architecture](docs/media/architecture-flow.svg)
 
 ## Build locally
 
@@ -36,6 +52,8 @@ If the project lives in a cloud-synced folder, point the app's generated files a
 ```
 
 ## Pair and verify on your devices
+
+![3-Step Pairing Flow](docs/media/pairing-flow.svg)
 
 1. Put the phone and Mac on the same network with local discovery enabled. Open both apps.
 2. Select **Pair an Android phone** on the Mac. On the phone, use **Scan Mac QR code** or paste the Mac's pairing code into the pairing field. A code expires after two minutes and generating another invalidates the previous code.
