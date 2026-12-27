@@ -685,6 +685,24 @@ final class MacModel: ObservableObject {
         }
     }
 
+    func openReceivedFile(_ transfer: RecentTransfer) {
+        guard !transfer.outgoing else { return }
+        let name = transfer.filename
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != "..",
+              let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        else { return }
+        let directory = downloads.appendingPathComponent("Continuity", isDirectory: true)
+        let url = directory.appendingPathComponent(name)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false else {
+            fileStatus = "Couldn’t find “\(name)” in Downloads / Continuity. It may have moved."
+            return
+        }
+        if !NSWorkspace.shared.open(url) {
+            fileStatus = "Couldn’t open “\(name)”. Try Open With in Finder."
+        }
+    }
+
     private func recordTransfer(_ filename: String, outgoing: Bool) {
         recentTransfers = Array(
             ([RecentTransfer(filename: filename, outgoing: outgoing)] + recentTransfers).prefix(Self.transferHistoryLimit)

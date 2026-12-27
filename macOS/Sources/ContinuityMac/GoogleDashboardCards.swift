@@ -582,26 +582,11 @@ struct TransferCard: View {
             if !model.recentTransfers.isEmpty {
                 Divider()
                 DisclosureGroup("Recent transfers (\(model.recentTransfers.count))") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.recentTransfers) { transfer in
-                            HStack(spacing: 10) {
-                                GoogleIconBadge(
-                                    systemImage: transfer.outgoing ? "arrow.up" : "arrow.down",
-                                    tone: transfer.outgoing ? .primary : .connected,
-                                    size: 28,
-                                    iconSize: 12,
-                                    circular: true
-                                )
-                                Text(transfer.filename)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .accessibilityLabel("\(transfer.outgoing ? "Sent" : "Received") \(transfer.filename)")
-                                Spacer()
-                                Text(transfer.time.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption)
-                                    .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
-                            }
+                    TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                        let cutoff = timeline.date.addingTimeInterval(-3600)
+                        VStack(alignment: .leading, spacing: 10) {
+                            transferSection("Last hour", model.recentTransfers.filter { $0.time > cutoff })
+                            transferSection("Older", model.recentTransfers.filter { $0.time <= cutoff })
                         }
                     }
                     .padding(.top, 10)
@@ -610,6 +595,49 @@ struct TransferCard: View {
         }
         .padding(22)
         .googleCard(prominent: currentTransfer != nil)
+    }
+
+    @ViewBuilder
+    private func transferSection(_ title: String, _ transfers: [RecentTransfer]) -> some View {
+        if !transfers.isEmpty {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(transfers) { transfer in
+                if transfer.outgoing {
+                    transferLabel(transfer)
+                } else {
+                    Button { model.openReceivedFile(transfer) } label: {
+                        transferLabel(transfer)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open received file")
+                }
+            }
+        }
+    }
+
+    private func transferLabel(_ transfer: RecentTransfer) -> some View {
+        HStack(spacing: 10) {
+            GoogleIconBadge(
+                systemImage: transfer.outgoing ? "arrow.up" : "arrow.down",
+                tone: transfer.outgoing ? .primary : .connected,
+                size: 28,
+                iconSize: 12,
+                circular: true
+            )
+            Text(transfer.filename)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityLabel("\(transfer.outgoing ? "Sent" : "Received") \(transfer.filename)")
+            Spacer()
+            Text(transfer.time.formatted(date: .abbreviated, time: .shortened))
+                .font(.caption)
+                .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
+            if !transfer.outgoing {
+                Image(systemName: "arrow.up.forward.square").foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var transferSubtitle: String {

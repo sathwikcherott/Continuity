@@ -20,13 +20,14 @@ class ClipboardLinkService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == stopAction) {
             phone.setClipboardEnabled(false)
-            stopSelf()
-            return START_NOT_STICKY
         }
         return try {
             startForeground(notificationId, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-            val enabled = phone.paired && phone.clipboardRequested
-            phone.clipboardServiceChanged(enabled)
+            phone.refreshLinkNotification = {
+                startForeground(notificationId, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            }
+            val enabled = phone.paired
+            phone.linkServiceChanged(enabled)
             if (enabled) {
                 START_STICKY
             } else {
@@ -34,14 +35,15 @@ class ClipboardLinkService : Service() {
                 START_NOT_STICKY
             }
         } catch (_: RuntimeException) {
-            phone.clipboardServiceFailed()
+            phone.linkServiceFailed()
             stopSelf()
             START_NOT_STICKY
         }
     }
 
     override fun onDestroy() {
-        phone.clipboardServiceChanged(false)
+        phone.refreshLinkNotification = null
+        phone.linkServiceChanged(false)
         super.onDestroy()
     }
 
@@ -49,7 +51,7 @@ class ClipboardLinkService : Service() {
 
     private fun notification(): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channelId, "Clipboard sync", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "Mac connection", NotificationManager.IMPORTANCE_LOW)
         )
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE)
@@ -57,16 +59,20 @@ class ClipboardLinkService : Service() {
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle("Continuity clipboard sync")
-            .setContentText("Receiving copied text from your paired Mac")
+            .setContentTitle("Continuity")
+            .setContentText("Keeping your paired Mac connection available")
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Stop sync", stop).build())
+            .apply {
+                if (phone.clipboardRequested) {
+                    addAction(Notification.Action.Builder(null, "Turn off clipboard sharing", stop).build())
+                }
+            }
             .build()
     }
 
     private companion object {
-        const val channelId = "continuity-clipboard"
+        const val channelId = "continuity-link"
         const val notificationId = 2041
         const val stopAction = "local.continuity.STOP_CLIPBOARD"
     }

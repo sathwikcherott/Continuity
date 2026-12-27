@@ -122,7 +122,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         clipboardManager.addPrimaryClipChangedListener(clipboardListener)
-        model.ensureClipboardService()
+        model.ensureLinkService()
     }
 
     override fun onStop() {
@@ -789,10 +789,20 @@ private fun LatestActivity(model: PhoneModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var openingFile by remember { mutableStateOf(false) }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(model.recentTransfers) {
+        while (true) {
+            now = System.currentTimeMillis()
+            val next = model.recentTransfers.map { it.completedAt + DateUtils.HOUR_IN_MILLIS }
+                .filter { it > now }.minOrNull()
+            delay(minOf(DateUtils.MINUTE_IN_MILLIS, next?.minus(now) ?: DateUtils.MINUTE_IN_MILLIS))
+        }
+    }
+    val (recent, older) = model.recentTransfers.partition { it.completedAt > now - DateUtils.HOUR_IN_MILLIS }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         GoogleSectionLabel("Recent transfers")
-        GoogleCard {
-            if (model.recentTransfers.isEmpty()) {
+        if (model.recentTransfers.isEmpty()) {
+            GoogleCard {
                 Text("No completed transfers yet", fontWeight = FontWeight.SemiBold)
                 Text(
                     "Files you send or receive will appear here.",
@@ -800,10 +810,17 @@ private fun LatestActivity(model: PhoneModel) {
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(top = 4.dp)
                 )
-            } else {
-                model.recentTransfers.forEachIndexed { index, transfer ->
+            }
+        }
+        for ((title, transfers) in listOf("Last hour" to recent, "Older" to older)) {
+            if (transfers.isEmpty()) continue
+            GoogleCard {
+                Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(bottom = 8.dp))
+
+                transfers.forEachIndexed { index, transfer ->
                     if (index > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                    RecentTransferRow(transfer, enabled = !openingFile) {
+                    RecentTransferRow(transfer, now, enabled = !openingFile) {
                         if (!openingFile) {
                             openingFile = true
                             scope.launch {
@@ -824,9 +841,9 @@ private fun LatestActivity(model: PhoneModel) {
 }
 
 @Composable
-private fun RecentTransferRow(transfer: TransferRecord, enabled: Boolean, onOpen: () -> Unit) {
+private fun RecentTransferRow(transfer: TransferRecord, now: Long, enabled: Boolean, onOpen: () -> Unit) {
     val relativeTime = DateUtils.getRelativeTimeSpanString(
-        transfer.completedAt, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS
+        transfer.completedAt, now, DateUtils.MINUTE_IN_MILLIS
     )
     Row(
         modifier = Modifier

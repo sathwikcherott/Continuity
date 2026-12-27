@@ -27,6 +27,7 @@
         android:usesCleartextTraffic="false">
         <service
             android:name=".ClipboardLinkService"
+            android:stopWithTask="false"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <service

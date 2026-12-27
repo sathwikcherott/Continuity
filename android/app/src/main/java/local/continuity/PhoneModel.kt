@@ -46,8 +46,9 @@ internal class PhoneModel(private val app: Application) {
     var showLockedPreviews by mutableStateOf(prefs.getBoolean(lockedPreviewsKey, false))
         private set
     private val notificationsKey = "notificationMirrorV1"
-    private var clipboardServiceActive = false
-    private var clipboardServiceStarting = false
+    var refreshLinkNotification: (() -> Unit)? = null
+    private var linkServiceActive = false
+    private var linkServiceStarting = false
     private var notificationListenerActive by mutableStateOf(false)
 
     var notificationsRequested by mutableStateOf(prefs.getBoolean(notificationsKey, false))
@@ -155,7 +156,10 @@ internal class PhoneModel(private val app: Application) {
         sendingClipboard = false
         clipboardUploadSupported = false
         paired = !removed && prefs.contains(peerKey)
-        if (!paired) macName = null
+        if (!paired) {
+            macName = null
+            app.stopService(Intent(app, ClipboardLinkService::class.java))
+        }
         pairing = false
         if (!paired) {
             chatMessages = emptyList()
@@ -228,12 +232,13 @@ internal class PhoneModel(private val app: Application) {
         clipboardRevision = setting.revision
         clipboardRequested = enabled
         run?.clipboardSetting = setting
+        refreshLinkNotification?.invoke()
         clipboardError = null
         prefs.edit().putBoolean(clipboardKey, enabled).putLong(revisionKey, clipboardRevision).apply()
         if (enabled) {
             lastClipboardTimestamp = System.currentTimeMillis()
-            run?.receiveClipboard = clipboardServiceActive
-            ensureClipboardService()
+            run?.receiveClipboard = linkServiceActive
+            ensureLinkService()
         } else {
             run?.receiveClipboard = false
             run?.clipboardOutbound?.clear()
@@ -242,7 +247,6 @@ internal class PhoneModel(private val app: Application) {
                 finishSelectedTextCopy("Clipboard sharing was turned off.")
             }
             clipboardSendStatus = null
-            if (clipboardServiceActive) app.stopService(Intent(app, ClipboardLinkService::class.java))
         }
         ClipboardTileService.refresh(app)
     }
@@ -252,33 +256,31 @@ internal class PhoneModel(private val app: Application) {
         prefs.edit().putBoolean(darkThemeKey, enabled).apply()
     }
 
-    fun ensureClipboardService() {
-        if (!paired || !clipboardRequested || clipboardServiceActive || clipboardServiceStarting) return
-        clipboardServiceStarting = true
+    fun ensureLinkService() {
+        if (!paired || linkServiceActive || linkServiceStarting) return
+        linkServiceStarting = true
         try {
             app.startForegroundService(Intent(app, ClipboardLinkService::class.java))
         } catch (_: android.app.ForegroundServiceStartNotAllowedException) {
             // Android may defer background startup until the activity next opens.
-            clipboardServiceStarting = false
-            run?.receiveClipboard = true
-            clipboardError = "Open Continuity to keep clipboard sharing running in the background."
+            linkServiceStarting = false
+            run?.receiveClipboard = clipboardRequested
+            clipboardError = "Open Continuity to keep the Mac connection running in the background."
         } catch (_: RuntimeException) {
-            clipboardServiceFailed()
+            linkServiceFailed()
         }
     }
 
-    fun clipboardServiceChanged(active: Boolean) {
-        clipboardServiceStarting = false
-        clipboardServiceActive = active
+    fun linkServiceChanged(active: Boolean) {
+        linkServiceStarting = false
+        linkServiceActive = active
         if (active) clipboardError = null
-        if (!active && clipboardRequested && clipboardFocus) ensureClipboardService()
         run?.receiveClipboard = active && clipboardRequested
     }
 
-    fun clipboardServiceFailed() {
-        clipboardServiceStarting = false
-        setClipboardEnabled(false)
-        clipboardError = "Could not keep clipboard sync running. Try turning it on again."
+    fun linkServiceFailed() {
+        linkServiceChanged(false)
+        clipboardError = "Could not keep the Mac connection running. Reopen Continuity to retry."
     }
 
     private fun receiveClipboard(text: String) {
@@ -485,7 +487,7 @@ internal class PhoneModel(private val app: Application) {
                     if (!wasPaired || !prefs.contains(clipboardKey)) {
                         applyClipboardSetting(ClipboardSetting(true, 0))
                     } else {
-                        ensureClipboardService()
+                        ensureLinkService()
                     }
                 }
             },
@@ -539,7 +541,7 @@ internal class PhoneModel(private val app: Application) {
             } }
         )).also {
             it.clipboardSetting = if (paired && prefs.contains(clipboardKey)) clipboardSetting else null
-            it.receiveClipboard = clipboardServiceActive && clipboardRequested
+            it.receiveClipboard = linkServiceActive && clipboardRequested
         }
     }
 
@@ -587,7 +589,7 @@ internal class PhoneModel(private val app: Application) {
             runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
         val history = listOf(TransferRecord(name, sent, System.currentTimeMillis(), uri)) + recentTransfers
-        val updated = history.take(5)
+        val updated = history.take(20)
         recentTransfers = updated
         val encoded = JSONArray().apply {
             updated.forEach { put(JSONObject().apply {
