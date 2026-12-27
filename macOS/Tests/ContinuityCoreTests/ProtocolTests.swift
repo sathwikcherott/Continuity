@@ -6,6 +6,16 @@ import Vision
 @testable import ContinuityCore
 
 struct ProtocolTests {
+    @Test func clipboardSettingConflicts() {
+        let off = ClipboardSetting(enabled: false, revision: 2)
+        let on = ClipboardSetting(enabled: true, revision: 2)
+        #expect(off.supersedes(on))
+        #expect(!on.supersedes(off))
+        #expect(!off.supersedes(off))
+        #expect(ClipboardSetting(enabled: true, revision: 3).supersedes(off))
+        #expect(!ClipboardSetting(enabled: false, revision: 1).supersedes(on))
+    }
+
     @Test func incompleteAndInvalidFilesNeverPublish() throws {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)

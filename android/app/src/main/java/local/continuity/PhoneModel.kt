@@ -30,6 +30,9 @@ internal class PhoneModel(private val app: Application) {
     private val peerKey = "macPinV1"
     private val macNameKey = "macNameV1"
     private val routeKey = "macRouteV1"
+    private val revisionKey = "clipboardRevisionV1"
+    private var clipboardRevision = prefs.getLong(revisionKey, 0)
+    private val clipboardSetting get() = ClipboardSetting(clipboardRequested, clipboardRevision)
     private val clipboardKey = "receiveMacClipboardV1"
     private val autoSendClipboardKey = "autoSendPhoneClipboardV1"
     private var clipboardFocus = false
@@ -138,7 +141,7 @@ internal class PhoneModel(private val app: Application) {
     fun forget() {
         setDirectSmsEnabled(app, false)
         setAutoSendClipboardEnabled(false)
-        setClipboardEnabled(false)
+        applyClipboardSetting(ClipboardSetting(false, 0))
         finishSelectedTextCopy("The Mac pairing was removed.")
         updateLockedPreviews(false)
         setNotificationsEnabled(false)
@@ -217,15 +220,24 @@ internal class PhoneModel(private val app: Application) {
 
     fun setClipboardEnabled(enabled: Boolean) {
         if (enabled && !paired) return
+        if (enabled != clipboardRequested) applyClipboardSetting(ClipboardSetting(enabled, clipboardRevision + 1))
+    }
+
+    private fun applyClipboardSetting(setting: ClipboardSetting) {
+        val enabled = setting.enabled
+        clipboardRevision = setting.revision
         clipboardRequested = enabled
+        run?.clipboardSetting = setting
         clipboardError = null
-        prefs.edit().putBoolean(clipboardKey, enabled).apply()
+        prefs.edit().putBoolean(clipboardKey, enabled).putLong(revisionKey, clipboardRevision).apply()
         if (enabled) {
             lastClipboardTimestamp = System.currentTimeMillis()
+            run?.receiveClipboard = clipboardServiceActive
             ensureClipboardService()
         } else {
             run?.receiveClipboard = false
-            if (run?.clipboardOutbound?.poll() != null) {
+            run?.clipboardOutbound?.clear()
+            if (sendingClipboard) {
                 sendingClipboard = false
                 finishSelectedTextCopy("Clipboard sharing was turned off.")
             }
@@ -245,6 +257,11 @@ internal class PhoneModel(private val app: Application) {
         clipboardServiceStarting = true
         try {
             app.startForegroundService(Intent(app, ClipboardLinkService::class.java))
+        } catch (_: android.app.ForegroundServiceStartNotAllowedException) {
+            // Android may defer background startup until the activity next opens.
+            clipboardServiceStarting = false
+            run?.receiveClipboard = true
+            clipboardError = "Open Continuity to keep clipboard sharing running in the background."
         } catch (_: RuntimeException) {
             clipboardServiceFailed()
         }
@@ -253,6 +270,8 @@ internal class PhoneModel(private val app: Application) {
     fun clipboardServiceChanged(active: Boolean) {
         clipboardServiceStarting = false
         clipboardServiceActive = active
+        if (active) clipboardError = null
+        if (!active && clipboardRequested && clipboardFocus) ensureClipboardService()
         run?.receiveClipboard = active && clipboardRequested
     }
 
@@ -263,7 +282,7 @@ internal class PhoneModel(private val app: Application) {
     }
 
     private fun receiveClipboard(text: String) {
-        if (!connected || !clipboardRequested || !clipboardServiceActive) return
+        if (!connected || !clipboardRequested || run?.receiveClipboard != true) return
         val clip = ClipData.newPlainText("Continuity", text)
         clip.description.extras = PersistableBundle().apply {
             putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
@@ -464,7 +483,7 @@ internal class PhoneModel(private val app: Application) {
                     cancelAvailable = cancel
                     status = "Mac connected"
                     if (!wasPaired || !prefs.contains(clipboardKey)) {
-                        setClipboardEnabled(true)
+                        applyClipboardSetting(ClipboardSetting(true, 0))
                     } else {
                         ensureClipboardService()
                     }
@@ -472,6 +491,9 @@ internal class PhoneModel(private val app: Application) {
             },
             received = { value -> update { appendChat(value, outgoing = false) } },
             composeSms = { draft -> update { if (pendingSmsDraft == null) pendingSmsDraft = draft } },
+            clipboardSetting = { remote -> update {
+                if (remote.supersedes(clipboardSetting)) applyClipboardSetting(remote)
+            } },
             clipboardReceived = { value -> update { receiveClipboard(value) } },
             clipboardResult = { result -> update {
                 if (sendingClipboard) {
@@ -515,7 +537,10 @@ internal class PhoneModel(private val app: Application) {
                 receiveProgress = progress
                 if (progress?.bytes == 0L) receiveFileError = null
             } }
-        )).also { it.receiveClipboard = clipboardServiceActive && clipboardRequested }
+        )).also {
+            it.clipboardSetting = if (paired && prefs.contains(clipboardKey)) clipboardSetting else null
+            it.receiveClipboard = clipboardServiceActive && clipboardRequested
+        }
     }
 
     private fun displayName(uri: Uri): String = runCatching {

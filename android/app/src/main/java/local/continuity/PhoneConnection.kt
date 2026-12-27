@@ -66,6 +66,7 @@ internal class PhoneConnection(private val context: Context) {
         val ready: (Long?, Boolean, String?, Boolean, Boolean) -> Unit,
         val received: (String) -> Unit,
         val composeSms: (SmsDraft) -> Unit,
+        val clipboardSetting: (ClipboardSetting) -> Unit,
         val clipboardReceived: (String) -> Unit,
         val clipboardResult: (String) -> Unit,
         val fileReceived: (String, Uri) -> Unit,
@@ -143,6 +144,7 @@ internal class PhoneConnection(private val context: Context) {
                     fileCancel = true,
                     clipboard = true,
                     clipboardUpload = true,
+                    clipboardSync = true,
                     largeFiles = true,
                     galaxyM34 = true.takeIf { isGalaxyM34 },
                     phoneName = deviceName ?: modelName.takeIf(Wire::validDeviceName),
@@ -169,7 +171,7 @@ internal class PhoneConnection(private val context: Context) {
                 events.ready(fileLimit, ready.fileCancel == true, ready.macName,
                     ready.notifications == true, ready.clipboardUpload == true)
                 exchange(run, socket, input, output, events, fileLimit, largeFiles, ready.fileCancel == true,
-                    ready.clipboard == true, ready.clipboardUpload == true, ready.notifications == true, ready.deviceControls == true, ready.contacts == true, ready.sms == true, ready.smsDirect == true, ready.photos == true, ready.mirror == true)
+                    ready.clipboard == true, ready.clipboardUpload == true, ready.clipboardSync == true, ready.notifications == true, ready.deviceControls == true, ready.contacts == true, ready.sms == true, ready.smsDirect == true, ready.photos == true, ready.mirror == true)
             } catch (error: InterruptedException) {
                 throw error
             } catch (_: Exception) {
@@ -213,7 +215,7 @@ internal class PhoneConnection(private val context: Context) {
 
     private fun exchange(
         run: Run, socket: SSLSocket, input: DataInputStream, output: DataOutputStream, events: Events,
-        fileLimit: Long?, largeFiles: Boolean, fileCancel: Boolean, clipboardSupported: Boolean, clipboardUpload: Boolean,
+        fileLimit: Long?, largeFiles: Boolean, fileCancel: Boolean, clipboardSupported: Boolean, clipboardUpload: Boolean, clipboardSync: Boolean,
         notificationsSupported: Boolean, deviceControls: Boolean, contactsSupported: Boolean, smsSupported: Boolean, smsDirect: Boolean, photosSupported: Boolean, mirrorSupported: Boolean
     ) {
         socket.soTimeout = 40_000
@@ -233,6 +235,9 @@ internal class PhoneConnection(private val context: Context) {
         var advertisedPhotoAccess: Boolean? = null
         var nextPhotoAccessCheck = 0L
         var lastPing = SystemClock.elapsedRealtime()
+        var sentSetting: ClipboardSetting? = null
+        var remoteSetting: ClipboardSetting? = null
+        fun agreed() = !clipboardSync || (remoteSetting?.enabled == true && remoteSetting == run.clipboardSetting)
         var advertisedClipboard = false
         var advertisedNotifications: Boolean? = null
         var advertisedPhoneState: Wire.PhoneState? = null
@@ -287,12 +292,17 @@ internal class PhoneConnection(private val context: Context) {
                     advertisedPhoneState = state
                 }
             }
-            val receiveClipboard = run.receiveClipboard
+            val setting = run.clipboardSetting
+            if (clipboardSync && setting != null && setting != sentSetting) {
+                Wire.write(output, Wire.Message("clipboard-setting", clipboard = setting.enabled, text = setting.revision.toString()))
+                sentSetting = setting
+            }
+            val receiveClipboard = run.receiveClipboard && agreed()
             if (clipboardSupported && receiveClipboard != advertisedClipboard) {
                 Wire.write(output, Wire.Message("clipboard-state", clipboard = receiveClipboard))
                 advertisedClipboard = receiveClipboard
             }
-            if (clipboardUpload) run.clipboardOutbound.poll()?.let { text ->
+            if (clipboardUpload && agreed()) run.clipboardOutbound.poll()?.let { text ->
                 val bytes = text.toByteArray(Charsets.UTF_8)
                 if (bytes.size <= Wire.textLimit) {
                     Wire.write(output, Wire.Message("clipboard", text = text))
@@ -301,6 +311,7 @@ internal class PhoneConnection(private val context: Context) {
                     Wire.write(output, Wire.Message("clipboard-start", fileId = id))
                     var offset = 0
                     while (offset < bytes.size) {
+                        if (!agreed() || run.clipboardSetting?.enabled == false) return@let
                         val end = minOf(bytes.size, offset + Wire.chunkLimit)
                         val encoded = Base64.getEncoder().encodeToString(bytes.copyOfRange(offset, end))
                         Wire.write(output, Wire.Message("clipboard-chunk", fileId = id, text = encoded))
@@ -441,9 +452,15 @@ internal class PhoneConnection(private val context: Context) {
                         }
                     }
                     "text" -> events.received(requireNotNull(message.text))
+                    "clipboard-setting" -> {
+                        if (!clipboardSync) throw IOException("Clipboard setting not negotiated")
+                        val setting = ClipboardSetting(requireNotNull(message.clipboard), requireNotNull(message.text).toLong())
+                        remoteSetting = setting
+                        events.clipboardSetting(setting)
+                    }
                     "clipboard" -> {
                         if (!clipboardSupported) throw IOException("Clipboard not negotiated")
-                        if (run.receiveClipboard) events.clipboardReceived(requireNotNull(message.text))
+                        if (run.receiveClipboard && agreed()) events.clipboardReceived(requireNotNull(message.text))
                     }
                     "clipboard-start" -> {
                         if (!clipboardSupported) throw IOException("Clipboard not negotiated")
@@ -463,7 +480,7 @@ internal class PhoneConnection(private val context: Context) {
                         val data = incomingClipboardBuffer?.toByteArray()
                         incomingClipboardId = null
                         incomingClipboardBuffer = null
-                        if (run.receiveClipboard && data != null && data.isNotEmpty()) {
+                        if (run.receiveClipboard && agreed() && data != null && data.isNotEmpty()) {
                             val decoded = runCatching {
                                 Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString()
                             }.getOrNull()
@@ -629,6 +646,7 @@ internal class PhoneConnection(private val context: Context) {
     }
 
     class Run {
+        @Volatile var clipboardSetting: ClipboardSetting? = null
         @Volatile var receiveClipboard = false
         @Volatile var mirrorNotifications = false
         @Volatile var stopped = false

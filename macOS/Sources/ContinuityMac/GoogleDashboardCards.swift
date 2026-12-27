@@ -691,8 +691,8 @@ struct ClipboardCard: View {
             }
 
             Text(model.clipboardEnabled
-                 ? (model.clipboardReceiverReady ? "New plain-text copies on this Mac will be available to paste on your phone." : "Waiting for Android to enable clipboard sharing.")
-                 : "Keep copied text on this Mac until you turn it on.")
+                 ? (model.clipboardReceiverReady ? "New plain-text copies on this Mac will be available to paste on your phone." : "Waiting for your phone to connect and start sharing.")
+                 : "Turn on sharing here or on your phone.")
                 .font(.subheadline)
                 .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 .fixedSize(horizontal: false, vertical: true)

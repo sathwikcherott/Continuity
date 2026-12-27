@@ -9,6 +9,12 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.Base64
 
+// Independent of service readiness. Concurrent edits at the same revision favor privacy.
+internal data class ClipboardSetting(val enabled: Boolean, val revision: Long) {
+    fun supersedes(other: ClipboardSetting): Boolean =
+        revision > other.revision || (revision == other.revision && !enabled && other.enabled)
+}
+
 internal object Wire {
     const val version = 1
     const val serviceType = "_privcont._tcp"
@@ -91,9 +97,10 @@ internal object Wire {
         val phoneName: String? = null, val notifications: Boolean? = null,
         val notification: MirroredNotification? = null, val deviceControls: Boolean? = null,
         val phoneState: PhoneState? = null, val contacts: Boolean? = null, val contact: Contact? = null, val sms: Boolean? = null, val smsDirect: Boolean? = null, val photos: Boolean? = null, val filePreview: Boolean? = null, val mirror: Boolean? = null,
-        val clipboardUpload: Boolean? = null
+        val clipboardUpload: Boolean? = null, val clipboardSync: Boolean? = null
     ) {
         fun valid(): Boolean {
+            if (clipboardSync != null && (clipboard != true || type !in setOf("pair", "resume", "ready"))) return false
             if (clipboardUpload != null && (clipboard != true || type !in setOf("pair", "resume", "ready"))) return false
             if (deviceControls != null && type !in setOf("pair", "resume", "ready")) return false
             if (mirror != null && type !in setOf("pair", "resume", "ready")) return false
@@ -133,7 +140,7 @@ internal object Wire {
             }
             if (fileId != null || fileSize != null || ((fileCancel == true || largeFiles == true) && files != true) ||
                 ((files != null || fileCancel != null || largeFiles != null) && type !in setOf("pair", "resume", "ready"))) return false
-            if (clipboard != null && type !in setOf("pair", "resume", "ready", "clipboard-state")) return false
+            if (clipboard != null && type !in setOf("pair", "resume", "ready", "clipboard-state", "clipboard-setting")) return false
             return when (type) {
             "mirror-status" -> token == null && text in setOf("sharing", "stopped")
             "mirror-stop" -> token == null && text == null
@@ -166,6 +173,8 @@ internal object Wire {
             "sound-result" -> token == null && text in setOf("sound", "vibrate", "mute", "denied", "failed")
             "notification-state" -> notifications != null && token == null && text == null
             "notification" -> notification?.valid() == true && token == null && text == null
+            "clipboard-setting" -> clipboard != null && token == null && text != null &&
+                text.length in 1..15 && text.all { it in '0'..'9' }
             "clipboard-state" -> clipboard != null && token == null && text == null && files == null && fileCancel == null
             "clipboard-result" -> token == null && text in setOf("copied", "disabled", "failed")
             "pair" -> token?.let(hexPattern::matches) == true && text == null
@@ -283,7 +292,7 @@ internal object Wire {
         val message = Message(type, json.string("token"), json.string("text"), json.string("fileId"),
             json.boolean("files"), json.boolean("fileCancel"), fileSize, json.boolean("clipboard"),
             json.boolean("largeFiles"), json.string("macName"), json.boolean("galaxyM34"), json.string("phoneName"),
-            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact, json.boolean("sms"), json.boolean("smsDirect"), json.boolean("photos"), json.boolean("filePreview"), json.boolean("mirror"), json.boolean("clipboardUpload"))
+            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact, json.boolean("sms"), json.boolean("smsDirect"), json.boolean("photos"), json.boolean("filePreview"), json.boolean("mirror"), json.boolean("clipboardUpload"), json.boolean("clipboardSync"))
         if (!message.valid()) throw IOException("Invalid message")
         return message
     }
@@ -300,6 +309,7 @@ internal object Wire {
             message.fileCancel?.let { addProperty("fileCancel", it) }
             message.fileSize?.let { addProperty("fileSize", it) }
             message.clipboard?.let { addProperty("clipboard", it) }
+            message.clipboardSync?.let { addProperty("clipboardSync", it) }
             message.clipboardUpload?.let { addProperty("clipboardUpload", it) }
             message.largeFiles?.let { addProperty("largeFiles", it) }
             message.macName?.let { addProperty("macName", it) }

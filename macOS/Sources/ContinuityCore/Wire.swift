@@ -2,6 +2,21 @@ import CryptoKit
 import Foundation
 import Security
 
+public struct ClipboardSetting: Equatable {
+    public let enabled: Bool
+    public let revision: Int
+
+    public init(enabled: Bool, revision: Int) {
+        self.enabled = enabled
+        self.revision = revision
+    }
+
+    // Independent of service readiness. Concurrent edits at the same revision favor privacy.
+    public func supersedes(_ other: Self) -> Bool {
+        revision > other.revision || (revision == other.revision && !enabled && other.enabled)
+    }
+}
+
 public enum Wire {
     public static let version = 1
     public static let serviceType = "_privcont._tcp"
@@ -123,6 +138,7 @@ public enum Wire {
         let fileSize: Int64?
         let clipboard: Bool?
         let clipboardUpload: Bool?
+        let clipboardSync: Bool?
         let largeFiles: Bool?
         let macName: String?
         let galaxyM34: Bool?
@@ -145,7 +161,7 @@ public enum Wire {
                     galaxyM34: Bool? = nil, phoneName: String? = nil, notifications: Bool? = nil,
                     notification: MirroredNotification? = nil, deviceControls: Bool? = nil, phoneState: PhoneState? = nil,
                     contacts: Bool? = nil, contact: Contact? = nil, sms: Bool? = nil, smsDirect: Bool? = nil, photos: Bool? = nil, filePreview: Bool? = nil, mirror: Bool? = nil,
-                    clipboardUpload: Bool? = nil) {
+                    clipboardUpload: Bool? = nil, clipboardSync: Bool? = nil) {
             self.v = Wire.version
             self.type = type
             self.token = token
@@ -156,6 +172,7 @@ public enum Wire {
             self.fileSize = fileSize
             self.clipboard = clipboard
             self.clipboardUpload = clipboardUpload
+            self.clipboardSync = clipboardSync
             self.largeFiles = largeFiles
             self.macName = macName
             self.galaxyM34 = galaxyM34
@@ -175,6 +192,7 @@ public enum Wire {
 
         public var isValid: Bool {
             guard v == Wire.version else { return false }
+            if clipboardSync != nil, clipboard != true || !["pair", "resume", "ready"].contains(type) { return false }
             if clipboardUpload != nil, clipboard != true || !["pair", "resume", "ready"].contains(type) { return false }
             if deviceControls != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if sms != nil, !["pair", "resume", "ready"].contains(type) { return false }
@@ -214,7 +232,7 @@ public enum Wire {
             }
             guard fileId == nil, fileSize == nil, fileCancel != true || files == true, largeFiles != true || files == true,
                   (files == nil && fileCancel == nil && largeFiles == nil) || ["pair", "resume", "ready"].contains(type) else { return false }
-            guard clipboard == nil || ["pair", "resume", "ready", "clipboard-state"].contains(type) else { return false }
+            guard clipboard == nil || ["pair", "resume", "ready", "clipboard-state", "clipboard-setting"].contains(type) else { return false }
             switch type {
             case "mirror-status":
                 return token == nil && ["sharing", "stopped"].contains(text ?? "")
@@ -265,6 +283,9 @@ public enum Wire {
                 return notifications != nil && token == nil && text == nil
             case "notification":
                 return notification?.isValid == true && token == nil && text == nil
+            case "clipboard-setting":
+                guard clipboard != nil, token == nil, let text else { return false }
+                return (1...15).contains(text.utf8.count) && text.utf8.allSatisfy { (48...57).contains($0) }
             case "clipboard-state":
                 return clipboard != nil && token == nil && text == nil && files == nil && fileCancel == nil
             case "clipboard-result":

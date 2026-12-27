@@ -43,6 +43,7 @@ public final class ContinuityServer {
         case soundResult(String)
         case notificationsEnabled(Bool)
         case notification(Wire.MirroredNotification)
+        case clipboardSetting(ClipboardSetting)
         case clipboardReceiverReady(Bool)
         case clipboardReceived(String, reply: (String) -> Void)
         case filesAvailable(limit: Int64?)
@@ -65,6 +66,12 @@ public final class ContinuityServer {
         var fileLimit: Int64 { largeFiles ? Wire.fileLimit : Wire.legacyFileLimit }
         var clipboardSupported = false
         var clipboardUploadSupported = false
+        var clipboardSync = false
+        var localSetting: ClipboardSetting?
+        var remoteSetting: ClipboardSetting?
+        var clipboardAgreed: Bool {
+            !clipboardSync || (localSetting?.enabled == true && localSetting == remoteSetting)
+        }
         var clipboardReceiverReady = false
         var incomingClipboard: (id: String, data: Data)?
         var outgoingClipboard: (id: String, data: Data, offset: Int)?
@@ -365,9 +372,22 @@ public final class ContinuityServer {
         }
     }
 
+    public func syncClipboardSetting(_ setting: ClipboardSetting) {
+        queue.async { [weak self] in
+            guard let self, let session = self.active, session.clipboardSync,
+                  session.localSetting != setting else { return }
+            session.localSetting = setting
+            if !setting.enabled {
+                session.pendingClipboard = nil
+                session.outgoingClipboard = nil
+            }
+            self.send(Wire.Message("clipboard-setting", text: String(setting.revision), clipboard: setting.enabled), to: session)
+        }
+    }
+
     public func sendClipboard(_ text: String) {
         queue.async { [weak self] in
-            guard let self, let session = self.active, session.clipboardReceiverReady else { return }
+            guard let self, let session = self.active, session.clipboardAgreed, session.clipboardReceiverReady else { return }
             let data = Data(text.utf8)
             guard !data.isEmpty else { return }
             if data.count <= Wire.textLimit, session.outgoingClipboard == nil, session.outstanding < 15 {
@@ -386,7 +406,7 @@ public final class ContinuityServer {
     }
 
     private func sendNextClipboardChunk(_ session: Session) {
-        guard active === session, session.clipboardReceiverReady,
+        guard active === session, session.clipboardAgreed, session.clipboardReceiverReady,
               var current = session.outgoingClipboard else {
             session.outgoingClipboard = nil
             session.pendingClipboard = nil
@@ -641,6 +661,7 @@ public final class ContinuityServer {
             session.smsSupported = message.sms == true
             session.directSMS = session.smsSupported && message.smsDirect == true
             session.clipboardSupported = message.clipboard == true
+            session.clipboardSync = session.clipboardSupported && message.clipboardSync == true
             session.clipboardUploadSupported = session.clipboardSupported && message.clipboardUpload == true
             session.deviceControls = message.deviceControls == true
             session.notificationsSupported = message.notifications == true
@@ -660,7 +681,8 @@ public final class ContinuityServer {
                               smsDirect: session.directSMS ? true : nil,
                               photos: session.photosSupported ? true : nil,
                               mirror: session.mirrorSupported ? true : nil,
-                              clipboardUpload: session.clipboardUploadSupported ? true : nil), to: session)
+                              clipboardUpload: session.clipboardUploadSupported ? true : nil,
+                              clipboardSync: session.clipboardSync ? true : nil), to: session)
             emit(.offer(nil))
             emit(.paired(true))
             emit(.connected(true, galaxyM34: message.galaxyM34 == true, phoneName: message.phoneName))
@@ -762,6 +784,12 @@ public final class ContinuityServer {
         case "notification":
             guard active === session, session.notificationsEnabled, let notification = message.notification else { return false }
             emit(.notification(notification))
+        case "clipboard-setting":
+            guard active === session, session.clipboardSync, let enabled = message.clipboard,
+                  let text = message.text, let revision = Int(text) else { return false }
+            let setting = ClipboardSetting(enabled: enabled, revision: revision)
+            session.remoteSetting = setting
+            emit(.clipboardSetting(setting))
         case "clipboard-state":
             guard session.clipboardSupported, let enabled = message.clipboard else { return false }
             if enabled != session.clipboardReceiverReady {
@@ -770,6 +798,10 @@ public final class ContinuityServer {
             }
         case "clipboard":
             guard active === session, session.clipboardUploadSupported, let text = message.text else { return false }
+            guard session.clipboardAgreed else {
+                send(Wire.Message("clipboard-result", text: "disabled"), to: session)
+                return true
+            }
             emit(.clipboardReceived(text) { [weak self, weak session] result in
                 guard let self, let session else { return }
                 self.queue.async {
@@ -792,6 +824,10 @@ public final class ContinuityServer {
             session.incomingClipboard = nil
             guard let text = String(data: current.data, encoding: .utf8), !text.isEmpty else {
                 send(Wire.Message("clipboard-result", text: "failed"), to: session)
+                return true
+            }
+            guard session.clipboardAgreed else {
+                send(Wire.Message("clipboard-result", text: "disabled"), to: session)
                 return true
             }
             emit(.clipboardReceived(text) { [weak self, weak session] result in

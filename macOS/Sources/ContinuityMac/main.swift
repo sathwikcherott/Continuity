@@ -163,6 +163,10 @@ final class MacModel: ObservableObject {
     @Published var available = false
     @Published private(set) var clipboardReceiverReady = false
     @Published private(set) var clipboardEnabled = UserDefaults.standard.bool(forKey: "clipboardEnabledV1")
+    private var clipboardRevision = UserDefaults.standard.integer(forKey: "clipboardRevisionV1")
+    private var clipboardSetting: ClipboardSetting {
+        ClipboardSetting(enabled: clipboardEnabled, revision: clipboardRevision)
+    }
     @Published private(set) var clipboardStatus: String?
     private var clipboardWatcher: Timer?
     private var clipboardChangeCount = 0
@@ -296,7 +300,9 @@ final class MacModel: ObservableObject {
             if value {
                 phoneName = name ?? (galaxyM34 ? "Galaxy M34 5G" : nil)
                 if UserDefaults.standard.object(forKey: "clipboardEnabledV1") == nil {
-                    setClipboardEnabled(true)
+                    applyClipboardSetting(ClipboardSetting(enabled: true, revision: 0))
+                } else {
+                    server?.syncClipboardSetting(clipboardSetting)
                 }
             }
         case .paired(let value):
@@ -366,6 +372,8 @@ final class MacModel: ObservableObject {
             }
             let previous = phoneAlerts.filter { $0.id != notification.id }
             phoneAlerts = Array(([PhoneAlert(notification: notification)] + previous).prefix(30))
+        case .clipboardSetting(let remote):
+            if remote.supersedes(clipboardSetting) { applyClipboardSetting(remote) }
         case .clipboardReceiverReady(let value):
             clipboardReceiverReady = value
             updateClipboardWatcher()
@@ -443,8 +451,16 @@ final class MacModel: ObservableObject {
     }
 
     func setClipboardEnabled(_ enabled: Bool) {
-        clipboardEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "clipboardEnabledV1")
+        guard enabled != clipboardEnabled else { return }
+        applyClipboardSetting(ClipboardSetting(enabled: enabled, revision: clipboardRevision + 1))
+    }
+
+    private func applyClipboardSetting(_ setting: ClipboardSetting) {
+        clipboardEnabled = setting.enabled
+        clipboardRevision = setting.revision
+        UserDefaults.standard.set(setting.enabled, forKey: "clipboardEnabledV1")
+        UserDefaults.standard.set(setting.revision, forKey: "clipboardRevisionV1")
+        server?.syncClipboardSetting(setting)
         updateClipboardWatcher()
     }
 
@@ -679,7 +695,7 @@ final class MacModel: ObservableObject {
     }
 
     func forget() {
-        setClipboardEnabled(false)
+        applyClipboardSetting(ClipboardSetting(enabled: false, revision: 0))
         receivedFile = nil
         fileReceiveError = nil
         fileStatus = nil

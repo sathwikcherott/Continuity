@@ -14,6 +14,16 @@ import java.io.DataOutputStream
 import java.io.File
 
 class WireTest {
+    @Test fun clipboardSettingConflicts() {
+        val off = ClipboardSetting(false, 2)
+        val on = ClipboardSetting(true, 2)
+        assertTrue(off.supersedes(on))
+        assertFalse(on.supersedes(off))
+        assertFalse(off.supersedes(off))
+        assertTrue(ClipboardSetting(true, 3).supersedes(off))
+        assertFalse(ClipboardSetting(false, 1).supersedes(on))
+    }
+
     private val fixtures = JsonParser.parseString(
         sequenceOf(File("../../protocol/v1-fixtures.json"), File("../protocol/v1-fixtures.json"))
             .first { it.isFile }.readText()
