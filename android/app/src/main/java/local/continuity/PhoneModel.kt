@@ -39,6 +39,9 @@ internal class PhoneModel(private val app: Application) {
     private val darkThemeKey = "darkThemeV1"
     private val transferHistoryKey = "transferHistoryV1"
     private val chatHistoryKey = "chatHistoryV1"
+    private val lockedPreviewsKey = "lockedNotificationPreviewsV1"
+    var showLockedPreviews by mutableStateOf(prefs.getBoolean(lockedPreviewsKey, false))
+        private set
     private val notificationsKey = "notificationMirrorV1"
     private var clipboardServiceActive = false
     private var clipboardServiceStarting = false
@@ -137,6 +140,7 @@ internal class PhoneModel(private val app: Application) {
         setAutoSendClipboardEnabled(false)
         setClipboardEnabled(false)
         finishSelectedTextCopy("The Mac pairing was removed.")
+        updateLockedPreviews(false)
         setNotificationsEnabled(false)
         val removed = synchronized(trustLock) {
             generation++
@@ -182,6 +186,13 @@ internal class PhoneModel(private val app: Application) {
         notificationsRequested = enabled
         prefs.edit().putBoolean(notificationsKey, enabled).apply()
         refreshNotificationAccess()
+    }
+
+    fun updateLockedPreviews(enabled: Boolean) {
+        if (enabled && (!paired || !notificationsRequested)) return
+        showLockedPreviews = enabled
+        prefs.edit().putBoolean(lockedPreviewsKey, enabled).apply()
+        if (!enabled) run?.notificationOutbound?.clear()
     }
 
     fun notificationListenerChanged(active: Boolean) {

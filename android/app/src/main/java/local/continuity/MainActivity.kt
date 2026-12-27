@@ -1307,6 +1307,28 @@ private fun NotificationMirrorCard(model: PhoneModel) = GoogleCard {
             modifier = Modifier.semantics { contentDescription = "Mirror notifications" }
         )
     }
+    if (model.notificationsRequested) {
+        val label = "Show notification content when phone is locked"
+        Row(
+            modifier = Modifier.padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Private messages may appear on your paired Mac. Secret notifications stay hidden.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = model.showLockedPreviews,
+                onCheckedChange = model::updateLockedPreviews,
+                modifier = Modifier.semantics { contentDescription = label }
+            )
+        }
+    }
     if (model.notificationsRequested && !model.notificationAccess) {
         Spacer(Modifier.height(10.dp))
         FilledTonalButton(

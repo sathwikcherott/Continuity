@@ -63,6 +63,12 @@ If the project lives in a cloud-synced folder, point the app's generated files a
 
 If Bonjour discovery is blocked by a router or hotspot, Continuity’s pairing code already contains a private Mac address and listener port. On Android, use the **Connection fallback** field to enter or update that `address/port` route (for example, `192.168.1.2/50000`) and choose **Reconnect using this address**. That action tries the entered route first; ordinary reconnects still prefer Bonjour. The TLS certificate pin remains mandatory, so entering an address never bypasses pairing or authentication.
 
+## Notification previews while locked
+
+On Android, open **Device details** and turn on **Mirror notifications**. Grant notification access if prompted. To show private previews on the paired Mac even while the phone is locked, turn on **Show notification content when phone is locked**.
+
+The switch is off by default. When off, private alerts use the public preview supplied by the app, which may be blank. When on, anyone who can see the Mac’s alerts may see private content. Secret notifications are always skipped. Forgetting the Mac resets the switch.
+
 ## Automatic clipboard from Mac to Android
 
 Update both paired apps to 0.2.0. Turn on **Sync from Mac clipboard** in the Android app and **Send Mac clipboard automatically** in the Mac app. Once the link is ready, copy text in any Mac app and paste it directly in any Android app. Continuity stays connected in the Android background using a foreground service. Stop sync from its notification or from the switch in the app.

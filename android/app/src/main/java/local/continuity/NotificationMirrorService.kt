@@ -22,6 +22,16 @@ import android.service.notification.StatusBarNotification
 import android.telecom.TelecomManager
 import java.security.MessageDigest
 
+internal enum class PreviewMode { SKIP, PUBLIC_ONLY, FULL }
+
+internal fun previewMode(visibility: Int, locked: Boolean, showLockedPreviews: Boolean): PreviewMode =
+    when {
+        visibility == Notification.VISIBILITY_SECRET -> PreviewMode.SKIP
+        !locked || visibility == Notification.VISIBILITY_PUBLIC -> PreviewMode.FULL
+        visibility == Notification.VISIBILITY_PRIVATE && showLockedPreviews -> PreviewMode.FULL
+        else -> PreviewMode.PUBLIC_ONLY
+    }
+
 class NotificationMirrorService : NotificationListenerService() {
     private val icons = LruCache<String, String>(64)
     private val phone get() = (application as ContinuityApplication).phone
@@ -62,11 +72,15 @@ class NotificationMirrorService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!phone.canMirrorNotifications || sbn.packageName == packageName || sbn.user != Process.myUserHandle()) return
         val posted = sbn.notification
-        if (sbn.isOngoing || posted.flags and Notification.FLAG_GROUP_SUMMARY != 0 ||
-            posted.visibility == Notification.VISIBILITY_SECRET) return
+        if (sbn.isOngoing || posted.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
         val locked = getSystemService(KeyguardManager::class.java).isDeviceLocked
-        val visible = if (locked && posted.visibility != Notification.VISIBILITY_PUBLIC) posted.publicVersion else posted
+        val mode = previewMode(posted.visibility, locked, phone.showLockedPreviews)
+        val visible = when (mode) {
+            PreviewMode.SKIP -> return
+            PreviewMode.PUBLIC_ONLY -> posted.publicVersion
+            PreviewMode.FULL -> posted
+        }
         val extras = visible?.extras
         val message = extras?.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)?.let { messages ->
             runCatching { Notification.MessagingStyle.Message.getMessagesFromBundleArray(messages) }
@@ -93,7 +107,7 @@ class NotificationMirrorService : NotificationListenerService() {
         val missedCall = posted.category == Notification.CATEGORY_MISSED_CALL ||
             (status != null && isPhoneNotification(sbn.packageName))
         if (missedCall) {
-            if (locked && posted.visibility != Notification.VISIBILITY_PUBLIC) redactedCalls.put(sbn.key, true)
+            if (mode == PreviewMode.PUBLIC_ONLY) redactedCalls.put(sbn.key, true)
             else redactedCalls.remove(sbn.key)
             val caller = missedCaller(extras, appLabel, title, body)
             if (caller != null) {
