@@ -969,6 +969,7 @@ private fun DeviceDetailsScreen(
 
             NotificationMirrorCard(model)
             ContactsAccessCard()
+            WirelessFilesAccessCard()
             WirelessPhotosAccessCard()
             SmsAccessCard()
             GoogleCard {
@@ -1238,6 +1239,34 @@ private fun WirelessScreenCard(connected: Boolean) = GoogleCard {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 6.dp)
         )
+    }
+}
+
+@Composable
+private fun WirelessFilesAccessCard() = GoogleCard {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(filesEnabled(context)) }
+    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        enabled = android.os.Environment.isExternalStorageManager()
+        enableFiles(context, enabled)
+    }
+    Text("Wireless Files", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    Text(
+        "Your paired Mac can browse and copy shared files without asking again, even while the phone is locked. " +
+            "Android requires All files access. Continuity only reads files on request.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 8.dp)
+    )
+    FilledTonalButton(onClick = {
+        if (enabled || android.os.Environment.isExternalStorageManager()) {
+            enabled = !enabled
+            enableFiles(context, enabled)
+        } else {
+            settings.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + context.packageName)))
+        }
+    }) {
+        Text(if (enabled) "Turn off wireless files" else "Allow wireless files")
     }
 }
 

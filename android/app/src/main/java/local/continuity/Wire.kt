@@ -97,13 +97,14 @@ internal object Wire {
         val phoneName: String? = null, val notifications: Boolean? = null,
         val notification: MirroredNotification? = null, val deviceControls: Boolean? = null,
         val phoneState: PhoneState? = null, val contacts: Boolean? = null, val contact: Contact? = null, val sms: Boolean? = null, val smsDirect: Boolean? = null, val photos: Boolean? = null, val filePreview: Boolean? = null, val mirror: Boolean? = null,
-        val clipboardUpload: Boolean? = null, val clipboardSync: Boolean? = null
+        val clipboardUpload: Boolean? = null, val clipboardSync: Boolean? = null, val storage: Boolean? = null
     ) {
         fun valid(): Boolean {
             if (clipboardSync != null && (clipboard != true || type !in setOf("pair", "resume", "ready"))) return false
             if (clipboardUpload != null && (clipboard != true || type !in setOf("pair", "resume", "ready"))) return false
             if (deviceControls != null && type !in setOf("pair", "resume", "ready")) return false
             if (mirror != null && type !in setOf("pair", "resume", "ready")) return false
+            if (storage != null && (files != true || type !in setOf("pair", "resume", "ready"))) return false
             if (photos != null && type !in setOf("pair", "resume", "ready")) return false
             if (sms != null && type !in setOf("pair", "resume", "ready")) return false
             if (smsDirect != null && (sms != true || type !in setOf("pair", "resume", "ready"))) return false
@@ -147,6 +148,10 @@ internal object Wire {
             "mirror-input" -> token == null && (text?.toByteArray(Charsets.UTF_8)?.size ?: 0) in 1..1024
             "photos-cancel-video" -> token == null && text?.matches(idPattern) == true
             "photos-access" -> token == null && text in setOf("allowed", "denied")
+            "storage-request", "storage-result" -> {
+                val (id, payload) = splitSmsFrame(text) ?: return false
+                token == null && id.matches(idPattern) && payload.toByteArray().size in 1..16000
+            }
             "photos-request", "photos-result" -> {
                 val (id, payload) = splitSmsFrame(text) ?: return false
                 token == null && id.matches(idPattern) &&
@@ -292,7 +297,7 @@ internal object Wire {
         val message = Message(type, json.string("token"), json.string("text"), json.string("fileId"),
             json.boolean("files"), json.boolean("fileCancel"), fileSize, json.boolean("clipboard"),
             json.boolean("largeFiles"), json.string("macName"), json.boolean("galaxyM34"), json.string("phoneName"),
-            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact, json.boolean("sms"), json.boolean("smsDirect"), json.boolean("photos"), json.boolean("filePreview"), json.boolean("mirror"), json.boolean("clipboardUpload"), json.boolean("clipboardSync"))
+            json.boolean("notifications"), notification, json.boolean("deviceControls"), phoneState, json.boolean("contacts"), contact, json.boolean("sms"), json.boolean("smsDirect"), json.boolean("photos"), json.boolean("filePreview"), json.boolean("mirror"), json.boolean("clipboardUpload"), json.boolean("clipboardSync"), json.boolean("storage"))
         if (!message.valid()) throw IOException("Invalid message")
         return message
     }
@@ -321,6 +326,7 @@ internal object Wire {
             message.sms?.let { addProperty("sms", it) }
             message.filePreview?.let { addProperty("filePreview", it) }
             message.mirror?.let { addProperty("mirror", it) }
+            message.storage?.let { addProperty("storage", it) }
             message.photos?.let { addProperty("photos", it) }
             message.smsDirect?.let { addProperty("smsDirect", it) }
             message.contact?.let { add("contact", gson.toJsonTree(it)) }

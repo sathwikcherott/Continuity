@@ -1,4 +1,5 @@
 import AppKit
+import ContinuityCore
 import ImageIO
 import SwiftUI
 
@@ -7,7 +8,7 @@ final class PhoneFilesPresentation: ObservableObject {
 }
 
 private struct PhoneFolder {
-    let device: USBPhoneStorage.Device
+    let device: USBPhoneStorage.Device?
     let path: [String]
     let entries: [USBPhoneStorage.Entry]
 }
@@ -19,6 +20,25 @@ private final class PhoneFilesModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var savedFile: URL?
     @Published private(set) var choosingDestination = false
+
+    weak var server: ContinuityServer?
+    @Published private(set) var wireless = false
+
+    func use(_ server: ContinuityServer?) {
+        self.server = server
+        wireless = server != nil
+        folder = nil
+        thumbnails.removeAll()
+        refresh()
+    }
+
+    private func storageError(_ result: StorageResult) -> String {
+        switch result {
+        case .denied: return "On your phone, open Continuity → Device details → Wireless Files and allow file access. Then click Refresh."
+        case .busy: return "Another transfer is in progress. Try again when it finishes."
+        default: return "Couldn’t access this item. Check the phone connection and file permissions, then refresh."
+        }
+    }
 
     var busy: Bool { activity != nil || choosingDestination }
     private var thumbnails: [String: CGImage] = [:]
@@ -81,6 +101,24 @@ private final class PhoneFilesModel: ObservableObject {
         Task {
             defer { activity = nil }
             do {
+                if wireless {
+                    guard let server else { error = "Reconnect your phone and refresh."; return }
+                    let result = await server.requestStorage(path: path)
+                    guard case .folder(let items) = result else {
+                        error = storageError(result)
+                        if discover { folder = nil }
+                        return
+                    }
+                    let entries = await Task.detached(priority: .userInitiated) {
+                        items.map { USBPhoneStorage.Entry(name: $0.name, isDirectory: $0.isDirectory) }
+                            .sorted { a, b in
+                                if a.isDirectory != b.isDirectory { return a.isDirectory }
+                                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                            }
+                    }.value
+                    folder = PhoneFolder(device: nil, path: path, entries: entries)
+                    return
+                }
                 folder = try await Task.detached(priority: .userInitiated) {
                     let storage = try USBPhoneStorage()
                     let device = try (discover ? nil : previous) ?? storage.discover()
@@ -96,6 +134,23 @@ private final class PhoneFilesModel: ObservableObject {
 
     func chooseDestination(for entry: USBPhoneStorage.Entry) {
         guard !busy, !entry.isDirectory, let folder else { return }
+        guard let device = folder.device else {
+            guard let server else { error = "Reconnect your phone and refresh."; return }
+            activity = "Copying \(entry.name) to Downloads / Continuity…"
+            savedFile = nil
+            error = nil
+            Task {
+                defer { activity = nil }
+                let result = await server.requestStorage(path: folder.path + [entry.name], copy: true)
+                if case .saved(let name) = result {
+                    savedFile = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
+                        .appendingPathComponent("Continuity").appendingPathComponent(name)
+                } else {
+                    error = storageError(result)
+                }
+            }
+            return
+        }
         choosingDestination = true
         let panel = NSOpenPanel()
         panel.title = "Copy from Phone"
@@ -109,7 +164,7 @@ private final class PhoneFilesModel: ObservableObject {
             guard let self else { return }
             self.choosingDestination = false
             guard response == .OK, let destination = panel.url else { return }
-            self.copy(folder.path + [entry.name], on: folder.device, to: destination)
+            self.copy(folder.path + [entry.name], on: device, to: destination)
         }
     }
 
@@ -137,6 +192,7 @@ private final class PhoneFilesModel: ObservableObject {
 
 struct PhoneFilesView: View {
     @StateObject private var model = PhoneFilesModel()
+    @ObservedObject var connection: MacModel
     let close: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -146,11 +202,17 @@ struct PhoneFilesView: View {
                 GoogleIconBadge(systemImage: "folder.fill", tone: .primary, size: 40, iconSize: 18, circular: true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Phone Files").font(.title3.weight(.semibold))
-                    Text("Browse shared storage and copy files over USB.")
+                    Text(model.wireless ? "Paired connection • Copies save to Downloads / Continuity." : "Browse shared storage and copy files over USB.")
                         .font(.subheadline)
                         .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 }
                 Spacer()
+                if model.wireless || connection.wirelessFilesAvailable {
+                    Button(model.wireless ? "Use USB" : "Use paired connection") {
+                        model.use(model.wireless ? nil : connection.server)
+                    }
+                    .disabled(model.busy)
+                }
                 Button("Done", action: close)
                     .buttonStyle(GooglePillButtonStyle(role: .tonal, compact: true))
                     .keyboardShortcut(.cancelAction)
@@ -211,7 +273,7 @@ struct PhoneFilesView: View {
         .frame(minWidth: 620, minHeight: 450)
         .background(GoogleTheme.canvas(for: colorScheme))
         .interactiveDismissDisabled(model.busy)
-        .onAppear(perform: model.refresh)
+        .onAppear { model.use(connection.wirelessFilesAvailable ? connection.server : nil) }
     }
 
     @ViewBuilder
@@ -253,7 +315,7 @@ struct PhoneFilesView: View {
             .googleCard(cornerRadius: 16)
             .disabled(model.busy)
         } else {
-            Text(model.folder != nil ? "This folder is empty." : model.activity == nil ? "No USB folder open." : "")
+            Text(model.folder != nil ? "This folder is empty." : model.activity == nil ? "No folder open." : "")
                 .foregroundStyle(GoogleTheme.onSurfaceVariant(for: colorScheme))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .googleCard(cornerRadius: 16)
@@ -269,7 +331,7 @@ private final class PhoneFileRowState: ObservableObject {
 private struct PhoneFileRow: View {
     let entry: USBPhoneStorage.Entry
     let path: [String]
-    let device: USBPhoneStorage.Device
+    let device: USBPhoneStorage.Device?
     let model: PhoneFilesModel
     let onCopy: () -> Void
     @StateObject private var state = PhoneFileRowState()
@@ -309,7 +371,7 @@ private struct PhoneFileRow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer()
-            if state.isHovered {
+            if state.isHovered || device == nil {
                 Button(action: onCopy) {
                     Label("Copy", systemImage: "arrow.down.to.line")
                 }
@@ -326,8 +388,8 @@ private struct PhoneFileRow: View {
         .onHover { hovering in
             state.isHovered = hovering
         }
-        .task(id: "\(device.serial):\(path.joined(separator: "/"))") {
-            guard isImage else { return }
+        .task(id: "\(device?.serial ?? "paired"):\(path.joined(separator: "/"))") {
+            guard let device, isImage else { return }
             if let cached = model.cachedThumbnail(for: path) {
                 state.thumbnail = cached
                 return

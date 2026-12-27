@@ -151,6 +151,7 @@ public enum Wire {
         let contact: Contact?
         let sms: Bool?
         let smsDirect: Bool?
+        let storage: Bool?
         let photos: Bool?
         let filePreview: Bool?
         let mirror: Bool?
@@ -161,7 +162,7 @@ public enum Wire {
                     galaxyM34: Bool? = nil, phoneName: String? = nil, notifications: Bool? = nil,
                     notification: MirroredNotification? = nil, deviceControls: Bool? = nil, phoneState: PhoneState? = nil,
                     contacts: Bool? = nil, contact: Contact? = nil, sms: Bool? = nil, smsDirect: Bool? = nil, photos: Bool? = nil, filePreview: Bool? = nil, mirror: Bool? = nil,
-                    clipboardUpload: Bool? = nil, clipboardSync: Bool? = nil) {
+                    clipboardUpload: Bool? = nil, clipboardSync: Bool? = nil, storage: Bool? = nil) {
             self.v = Wire.version
             self.type = type
             self.token = token
@@ -185,6 +186,7 @@ public enum Wire {
             self.contact = contact
             self.sms = sms
             self.smsDirect = smsDirect
+            self.storage = storage
             self.photos = photos
             self.filePreview = filePreview
             self.mirror = mirror
@@ -198,6 +200,7 @@ public enum Wire {
             if sms != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if smsDirect != nil, sms != true { return false }
             if mirror != nil && !["pair", "resume", "ready"].contains(type) { return false }
+            if storage != nil, files != true || !["pair", "resume", "ready"].contains(type) { return false }
             if photos != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if contacts != nil, !["pair", "resume", "ready"].contains(type) { return false }
             if contact != nil, type != "contact" { return false }
@@ -244,6 +247,10 @@ public enum Wire {
                 return token == nil && text.map { Wire.parseHex($0, bytes: 16) != nil } == true
             case "photos-access":
                 return token == nil && ["allowed", "denied"].contains(text ?? "")
+            case "storage-request", "storage-result":
+                guard token == nil, let (id, payload) = Wire.splitSMSFrame(text),
+                      Wire.parseHex(id, bytes: 16) != nil else { return false }
+                return (1...16_000).contains(payload.utf8.count)
             case "photos-request", "photos-result":
                 guard token == nil, let (id, payload) = Wire.splitSMSFrame(text),
                       Wire.parseHex(id, bytes: 16) != nil else { return false }

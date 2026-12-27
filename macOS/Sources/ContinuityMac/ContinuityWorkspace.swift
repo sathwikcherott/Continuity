@@ -218,7 +218,7 @@ struct ContinuityWorkspace: View {
             if !Task.isCancelled { state.alertsFeedback = nil }
         }
         .sheet(isPresented: $phoneFiles.isPresented) {
-            PhoneFilesView { phoneFiles.isPresented = false }
+            PhoneFilesView(connection: model) { phoneFiles.isPresented = false }
         }
     }
 
@@ -596,7 +596,7 @@ struct ContinuityWorkspace: View {
         case .dashboard:
             return model.connected ? "Everything synced across your devices" : "Ready on your local network"
         case .files:
-            return "Send files or browse USB storage"
+            return "Send files or browse phone storage"
         case .messages:
             return "SMS from your Android phone"
         case .photos:

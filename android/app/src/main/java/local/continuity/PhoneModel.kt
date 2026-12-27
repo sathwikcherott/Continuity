@@ -140,6 +140,7 @@ internal class PhoneModel(private val app: Application) {
     }
 
     fun forget() {
+        enableFiles(app, false)
         setDirectSmsEnabled(app, false)
         setAutoSendClipboardEnabled(false)
         applyClipboardSetting(ClipboardSetting(false, 0))

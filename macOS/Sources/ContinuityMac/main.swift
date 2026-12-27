@@ -195,6 +195,7 @@ final class MacModel: ObservableObject {
     @Published private(set) var receiveProgress: ContinuityServer.TransferProgress?
     var canCancelFile: Bool { sendingFile && cancelAvailable && !cancelling && sendProgress?.finishing != true }
     let screenMirror = WirelessScreenMirror()
+    @Published private(set) var wirelessFilesAvailable = false
     var server: ContinuityServer?
 
     init() {
@@ -232,6 +233,8 @@ final class MacModel: ObservableObject {
             if !sharing { screenMirror.image = nil }
         case .mirrorFrame(let bytes):
             screenMirror.receive(bytes)
+        case .storageAvailable(let available):
+            wirelessFilesAvailable = available
         case .photosAccess(let supported, let allowed):
             wirelessPhotoAccess = allowed ? .allowed : supported ? .denied : .unavailable
         case .smsAvailable(let value):

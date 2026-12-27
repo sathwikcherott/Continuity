@@ -53,7 +53,7 @@ internal class PhoneConnection(private val context: Context) {
             }
     }
 
-    class OutgoingFile(val uri: Uri, val previewID: String? = null) {
+    class OutgoingFile(val uri: Uri, val previewID: String? = null, val storageID: String? = null) {
         private enum class Phase { SENDING, CANCELLED, FINISHING }
         private val phase = AtomicReference(Phase.SENDING)
         fun cancel() = phase.compareAndSet(Phase.SENDING, Phase.CANCELLED)
@@ -153,7 +153,7 @@ internal class PhoneConnection(private val context: Context) {
                     contacts = true,
                     sms = true,
                     smsDirect = true,
-                    photos = true,
+                    storage = true, photos = true,
                     mirror = true
                 ))
                 val ready = Wire.read(input)
@@ -171,7 +171,7 @@ internal class PhoneConnection(private val context: Context) {
                 events.ready(fileLimit, ready.fileCancel == true, ready.macName,
                     ready.notifications == true, ready.clipboardUpload == true)
                 exchange(run, socket, input, output, events, fileLimit, largeFiles, ready.fileCancel == true,
-                    ready.clipboard == true, ready.clipboardUpload == true, ready.clipboardSync == true, ready.notifications == true, ready.deviceControls == true, ready.contacts == true, ready.sms == true, ready.smsDirect == true, ready.photos == true, ready.mirror == true)
+                    ready.clipboard == true, ready.clipboardUpload == true, ready.clipboardSync == true, ready.notifications == true, ready.deviceControls == true, ready.contacts == true, ready.sms == true, ready.smsDirect == true, ready.photos == true, ready.mirror == true, ready.storage == true)
             } catch (error: InterruptedException) {
                 throw error
             } catch (_: Exception) {
@@ -216,7 +216,7 @@ internal class PhoneConnection(private val context: Context) {
     private fun exchange(
         run: Run, socket: SSLSocket, input: DataInputStream, output: DataOutputStream, events: Events,
         fileLimit: Long?, largeFiles: Boolean, fileCancel: Boolean, clipboardSupported: Boolean, clipboardUpload: Boolean, clipboardSync: Boolean,
-        notificationsSupported: Boolean, deviceControls: Boolean, contactsSupported: Boolean, smsSupported: Boolean, smsDirect: Boolean, photosSupported: Boolean, mirrorSupported: Boolean
+        notificationsSupported: Boolean, deviceControls: Boolean, contactsSupported: Boolean, smsSupported: Boolean, smsDirect: Boolean, photosSupported: Boolean, mirrorSupported: Boolean, storageSupported: Boolean
     ) {
         socket.soTimeout = 40_000
         var incoming: IncomingFile? = null
@@ -226,10 +226,11 @@ internal class PhoneConnection(private val context: Context) {
         var receiveRate = TransferRate(0L)
         val pendingReceipt = AtomicReference<PendingReceipt?>(null)
         val replies = ArrayBlockingQueue<Wire.Message>(8)
+        val storage = if (storageSupported && fileLimit != null) WirelessFiles(context, photoReader) else null
         val photos = if (photosSupported) WirelessPhotos(context, photoReader) else null
         val mirror = if (mirrorSupported) MirrorLink().also { MirrorLink.current.getAndSet(it)?.stop() } else null
         var advertisedSharing = false
-        val photoFiles = ArrayBlockingQueue<OutgoingFile>(1)
+        val requestedFiles = ArrayBlockingQueue<OutgoingFile>(1)
         val currentVideoPreview = AtomicReference<OutgoingFile?>(null)
         val cancelledVideoPreview = AtomicReference<String?>(null)
         var advertisedPhotoAccess: Boolean? = null
@@ -321,7 +322,7 @@ internal class PhoneConnection(private val context: Context) {
                 }
             }
             for (index in 1..8) {
-                val reply = replies.poll() ?: break
+                val reply = replies.poll() ?: storage?.poll() ?: break
                 Wire.write(output, reply)
             }
             if (notificationsSupported) {
@@ -363,7 +364,7 @@ internal class PhoneConnection(private val context: Context) {
                     throw IOException("File receipt timed out")
                 }
                 if (fileLimit != null && waiting == null) {
-                    (run.fileOutbound.poll() ?: photoFiles.poll())?.let { file ->
+                    (run.fileOutbound.poll() ?: requestedFiles.poll())?.let { file ->
                         try {
                             if (file.previewID != null && cancelledVideoPreview.get() == file.previewID) file.cancel()
                             sendFile(file, output, pendingReceipt, events, fileLimit, largeFiles, ::flushControls)
@@ -392,6 +393,14 @@ internal class PhoneConnection(private val context: Context) {
                     "pong" -> Unit
                     "mirror-stop" -> (mirror ?: throw IOException("Mirroring not negotiated")).stop()
                     "mirror-input" -> (mirror ?: throw IOException("Mirroring not negotiated")).input(requireNotNull(message.text))
+                    "storage-request" -> {
+                        if (storage == null) throw IOException("Storage not negotiated")
+                        val (id, payload) = requireNotNull(Wire.splitSmsFrame(message.text))
+                        storage.request(id, payload) { file ->
+                            !run.stopped && !socket.isClosed && pendingReceipt.get() == null &&
+                                requestedFiles.offer(OutgoingFile(Uri.fromFile(file), storageID = id))
+                        }
+                    }
                     "photos-request" -> {
                         if (photos == null) throw IOException("Photos not negotiated")
                         val (id, payload) = requireNotNull(Wire.splitSmsFrame(message.text))
@@ -400,9 +409,9 @@ internal class PhoneConnection(private val context: Context) {
                                 false
                             } else {
                                 val file = OutgoingFile(uri, previewID)
-                                if (previewID == null) photoFiles.offer(file)
+                                if (previewID == null) requestedFiles.offer(file)
                                 else if (!currentVideoPreview.compareAndSet(null, file)) false
-                                else if (photoFiles.offer(file)) true
+                                else if (requestedFiles.offer(file)) true
                                 else {
                                     currentVideoPreview.compareAndSet(file, null)
                                     false
@@ -540,7 +549,7 @@ internal class PhoneConnection(private val context: Context) {
                             throw IOException("Unexpected file receipt")
                         }
                         pendingReceipt.set(null)
-                        if (!receipt.preview) events.fileSent(when (message.text) {
+                        if (!receipt.silent) events.fileSent(when (message.text) {
                             "saved" -> "File saved on Mac."
                             "cancelled" -> "Transfer cancelled."
                             else -> "The Mac could not save the file."
@@ -555,6 +564,7 @@ internal class PhoneConnection(private val context: Context) {
             runCatching { socket.close() }
             contactsSync?.close()
             smsSync?.close()
+            storage?.close()
             photos?.close()
             if (mirror != null) {
                 MirrorLink.current.compareAndSet(mirror, null)
@@ -564,23 +574,31 @@ internal class PhoneConnection(private val context: Context) {
         }
     }
 
-    private data class PendingReceipt(val id: String, val expires: Long, val cancelled: Boolean, val preview: Boolean)
+    private data class PendingReceipt(val id: String, val expires: Long, val cancelled: Boolean, val silent: Boolean)
 
     private fun sendFile(file: OutgoingFile, output: DataOutputStream, pendingReceipt: AtomicReference<PendingReceipt?>,
                          events: Events, limit: Long, binary: Boolean, flushControls: () -> Unit) {
         val resolver = context.contentResolver
         val uri = file.uri
         val previewID = file.previewID
+        val storageID = file.storageID
+        val source = storageID?.let { java.io.File(requireNotNull(uri.path)) }
+        val userTransfer = previewID == null && storageID == null
         fun failed(reason: String) {
-            if (previewID == null) events.fileSent(reason)
+            if (storageID != null) Wire.write(output, Wire.Message("storage-result", text = "$storageID\n{\"status\":\"failed\"}"))
+            else if (previewID == null) events.fileSent(reason)
             else Wire.write(output, Wire.Message("photos-result", text = "$previewID\n{\"status\":\"failed\"}"))
         }
-        if (file.cancelled || previewID != null && !canBrowsePhotos(context)) {
+        if (file.cancelled || (storageID != null && !filesEnabled(context)) ||
+            (previewID != null && !canBrowsePhotos(context))) {
             failed("Transfer cancelled.")
             return
         }
         val info = runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (source != null) {
+                require(source.canonicalFile == source && source.isFile)
+                source.name to source.length()
+            } else resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
                 if (!cursor.moveToFirst()) null else cursor.getString(0)?.let { name ->
                     name to if (cursor.isNull(1)) null else cursor.getLong(1)
                 }
@@ -594,13 +612,16 @@ internal class PhoneConnection(private val context: Context) {
             failed("Update Continuity on the Mac to send files over 16 MiB.")
             return
         }
-        val input = runCatching { resolver.openInputStream(uri) }.getOrNull()
+        val input = runCatching {
+            if (source != null) java.nio.file.Files.newInputStream(source.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            else resolver.openInputStream(uri)
+        }.getOrNull()
         if (input == null) {
             failed("Could not open the selected file.")
             return
         }
         input.use {
-            val id = previewID ?: UUID.randomUUID().toString().replace("-", "")
+            val id = storageID ?: previewID ?: UUID.randomUUID().toString().replace("-", "")
             val hash = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(if (binary) Wire.binaryChunkLimit else Wire.chunkLimit)
             val total = info.second?.takeIf { it >= 0 }
@@ -610,7 +631,7 @@ internal class PhoneConnection(private val context: Context) {
                 filePreview = true.takeIf { previewID != null }))
             var lastUpdate = SystemClock.elapsedRealtime()
             val rate = TransferRate(lastUpdate)
-            if (previewID == null) events.sendProgress(Progress(0, total, name = name, updatedAtMs = lastUpdate))
+            if (userTransfer) events.sendProgress(Progress(0, total, name = name, updatedAtMs = lastUpdate))
             while (!file.cancelled) {
                 val count = it.read(buffer)
                 if (count < 0) break
@@ -627,7 +648,11 @@ internal class PhoneConnection(private val context: Context) {
                     Wire.write(output, Wire.Message("file-chunk", text = encoded, fileId = id))
                 }
                 val now = SystemClock.elapsedRealtime()
-                if (previewID == null && now - lastUpdate >= 100) {
+                if (storageID != null && now - lastUpdate >= 500) {
+                    lastUpdate = now
+                    if (!filesEnabled(context)) file.cancel()
+                }
+                if (userTransfer && now - lastUpdate >= 100) {
                     lastUpdate = now
                     events.sendProgress(Progress(size, total, name = name,
                         bytesPerSecond = rate.sample(size, now), updatedAtMs = now))
@@ -635,8 +660,8 @@ internal class PhoneConnection(private val context: Context) {
                 flushControls()
             }
             val finished = file.finish()
-            pendingReceipt.set(PendingReceipt(id, SystemClock.elapsedRealtime() + 45_000, !finished, previewID != null))
-            if (previewID == null) events.sendProgress(Progress(size, total, finishing = true, name = name))
+            pendingReceipt.set(PendingReceipt(id, SystemClock.elapsedRealtime() + 45_000, !finished, !userTransfer))
+            if (userTransfer) events.sendProgress(Progress(size, total, finishing = true, name = name))
             if (finished) {
                 Wire.write(output, Wire.Message("file-end", text = Wire.hex(hash.digest()), fileId = id))
             } else {

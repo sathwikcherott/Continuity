@@ -32,6 +32,7 @@ public final class ContinuityServer {
         case mirrorAvailability(Bool)
         case mirrorSharing(Bool)
         case mirrorFrame(Data)
+        case storageAvailable(Bool)
         case photosAccess(supported: Bool, allowed: Bool)
         case smsAvailable(Bool)
         case directSMS(available: Bool, allowed: Bool)
@@ -79,6 +80,13 @@ public final class ContinuityServer {
         var deviceControls = false
         var mirrorSupported = false
         var mirrorSharing = false
+        var storageSupported = false
+        var storageJob: StorageJob?
+        func finishStorage(_ result: StorageResult) {
+            let job = storageJob
+            storageJob = nil
+            job?.completion(result)
+        }
         var photosSupported = false
         var photosAllowed = false
         var photoRequests: [String: (PhotoReply?) -> Void] = [:]
@@ -257,6 +265,36 @@ public final class ContinuityServer {
         queue.async { [weak self] in
             guard let self, let session = self.active, session.mirrorSharing else { return }
             self.send(Wire.Message("mirror-stop"), to: session)
+        }
+    }
+
+    public func requestStorage(path: [String], copy: Bool = false) async -> StorageResult {
+        guard path.count <= 128, path.allSatisfy(Wire.validFilename), !copy || !path.isEmpty else { return .failed }
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, let session = self.active, session.storageSupported else {
+                    continuation.resume(returning: .failed)
+                    return
+                }
+                guard session.storageJob == nil, session.outstanding < 15,
+                      !copy || (session.incoming == nil && session.videoPreview == nil) else {
+                    continuation.resume(returning: .busy)
+                    return
+                }
+                let job = StorageJob(copyName: copy ? path.last : nil) { continuation.resume(returning: $0) }
+                let request = StorageRequest(action: copy ? "copy" : "list", path: path)
+                guard let data = try? JSONEncoder().encode(request), data.count <= 12_000 else {
+                    continuation.resume(returning: .failed)
+                    return
+                }
+                session.storageJob = job
+                let id = job.id
+                self.send(Wire.Message("storage-request", text: id + "\n" + String(decoding: data, as: UTF8.self)), to: session)
+                self.queue.asyncAfter(deadline: .now() + 60) { [weak session] in
+                    guard let session, session.storageJob?.id == id, session.incoming?.id != id else { return }
+                    session.finishStorage(.failed)
+                }
+            }
         }
     }
 
@@ -666,6 +704,7 @@ public final class ContinuityServer {
             session.deviceControls = message.deviceControls == true
             session.notificationsSupported = message.notifications == true
             session.files = message.files == true
+            session.storageSupported = session.files && message.storage == true
             session.fileCancel = session.files && message.fileCancel == true
             session.largeFiles = session.files && message.largeFiles == true
             let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?
@@ -682,7 +721,8 @@ public final class ContinuityServer {
                               photos: session.photosSupported ? true : nil,
                               mirror: session.mirrorSupported ? true : nil,
                               clipboardUpload: session.clipboardUploadSupported ? true : nil,
-                              clipboardSync: session.clipboardSync ? true : nil), to: session)
+                              clipboardSync: session.clipboardSync ? true : nil,
+                              storage: session.storageSupported ? true : nil), to: session)
             emit(.offer(nil))
             emit(.paired(true))
             emit(.connected(true, galaxyM34: message.galaxyM34 == true, phoneName: message.phoneName))
@@ -693,6 +733,7 @@ public final class ContinuityServer {
             }
             emit(.mirrorSharing(false))
             emit(.mirrorAvailability(session.mirrorSupported))
+            emit(.storageAvailable(session.storageSupported))
             emit(.photosAccess(supported: session.photosSupported, allowed: false))
             emit(.smsAvailable(session.smsSupported))
             emit(.directSMS(available: session.directSMS, allowed: false))
@@ -724,6 +765,15 @@ public final class ContinuityServer {
             guard active === session, session.photosSupported else { return false }
             session.photosAllowed = message.text == "allowed"
             emit(.photosAccess(supported: true, allowed: session.photosAllowed))
+        case "storage-result":
+            guard active === session, session.storageSupported,
+                  let (id, payload) = Wire.splitSMSFrame(message.text) else { return false }
+            guard let job = session.storageJob, job.id == id, session.incoming?.id != id else { return true }
+            guard let reply = try? JSONDecoder().decode(StorageReply.self, from: Data(payload.utf8)) else {
+                session.finishStorage(.failed)
+                return true
+            }
+            if let result = job.consume(reply) { session.finishStorage(result) }
         case "photos-result":
             guard active === session, session.photosSupported,
                   let (id, payload) = Wire.splitSMSFrame(message.text) else { return false }
@@ -887,6 +937,9 @@ public final class ContinuityServer {
         switch message.type {
         case "file-start":
             guard session.incoming == nil else { return false }
+            if let job = session.storageJob, job.id == id {
+                guard job.copyName == value else { return false }
+            }
             let preview = session.videoPreview.flatMap { $0.id == id ? $0 : nil }
             guard (message.filePreview == true) == (preview != nil) else { return false }
             do {
@@ -918,6 +971,7 @@ public final class ContinuityServer {
             } else {
                 emit(.receiveProgress(nil))
             }
+            if session.storageJob?.id == id { session.finishStorage(.failed) }
             send(Wire.Message("file-result", text: "cancelled", fileId: id), to: session)
         case "file-end":
             guard let incoming = session.incoming, incoming.id == id else { return false }
@@ -935,6 +989,7 @@ public final class ContinuityServer {
                     emit(.fileReceiveFailed("Could not verify or save the download."))
                 }
             }
+            if session.storageJob?.id == id { session.finishStorage(saved.map(StorageResult.saved) ?? .failed) }
             send(Wire.Message("file-result", text: saved == nil ? "failed" : "saved", fileId: id), to: session)
         case "file-result":
             guard let outgoing = session.outgoing, outgoing.id == id, outgoing.replyDeadline != nil,
@@ -1008,6 +1063,7 @@ public final class ContinuityServer {
         session.ping = nil
         for completion in session.photoRequests.values { completion(nil) }
         session.photoRequests.removeAll()
+        session.finishStorage(.failed)
         if let incoming = session.incoming, session.videoPreview?.id != incoming.id { emit(.receiveProgress(nil)) }
         session.incoming = nil
         session.videoPreview?.finish(nil)
@@ -1023,6 +1079,7 @@ public final class ContinuityServer {
             emit(.usbLink(false))
             emit(.mirrorSharing(false))
             emit(.mirrorAvailability(false))
+            emit(.storageAvailable(false))
             emit(.photosAccess(supported: false, allowed: false))
             emit(.smsAvailable(false))
             emit(.directSMS(available: false, allowed: false))
