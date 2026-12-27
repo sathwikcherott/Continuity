@@ -123,6 +123,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         clipboardManager.addPrimaryClipChangedListener(clipboardListener)
         model.ensureLinkService()
+        model.updates.refreshPermission()
     }
 
     override fun onStop() {
@@ -312,6 +313,7 @@ private fun ConnectedHome(
             openAppearance = openAppearanceOptions
         ) {
             DashboardConnection(macName, model.connected, model.status, openDeviceDetails)
+            if (model.updates.confirmation != null) UpdateStatus(model.updates)
             DashboardControls(
                 clipboardEnabled = model.clipboardRequested,
                 toggleClipboard = toggleClipboard,
@@ -628,6 +630,7 @@ private fun TransfersScreen(model: PhoneModel, chooseFile: () -> Unit, onBack: (
         ) {
             SendFilesButton(model.connected && model.filesAvailable && !model.sendingFile, chooseFile)
             TransferDetails(model)
+            UpdateStatus(model.updates)
             LatestActivity(model)
         }
     }
@@ -967,6 +970,7 @@ private fun DeviceDetailsScreen(
 
             GoogleSectionLabel("Features & Permissions", Modifier.padding(top = 6.dp))
 
+            SelfUpdateCard(model.updates)
             NotificationMirrorCard(model)
             ContactsAccessCard()
             WirelessFilesAccessCard()
@@ -1240,6 +1244,44 @@ private fun WirelessScreenCard(connected: Boolean) = GoogleCard {
             modifier = Modifier.padding(top = 6.dp)
         )
     }
+}
+
+@Composable
+private fun UpdateStatus(updates: SelfUpdate) {
+    val context = LocalContext.current
+    updates.status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    updates.confirmation?.let { confirmation ->
+        FilledTonalButton(onClick = {
+            runCatching { context.startActivity(confirmation) }.onFailure {
+                Toast.makeText(context, "Open the update in Transfers to continue.", Toast.LENGTH_LONG).show()
+            }
+        }) { Text("Review update") }
+    }
+}
+
+@Composable
+private fun SelfUpdateCard(updates: SelfUpdate) = GoogleCard {
+    val context = LocalContext.current
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        updates.configure(true)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Automatic updates", style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Switch(checked = updates.enabled && updates.allowed, onCheckedChange = { enable ->
+            if (enable && !updates.allowed) {
+                runCatching {
+                    permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + context.packageName)))
+                }.onFailure {
+                    Toast.makeText(context, "Open Install unknown apps in Android Settings.", Toast.LENGTH_LONG).show()
+                }
+            } else updates.configure(enable)
+        })
+    }
+    Text("Install newer Continuity builds sent by your paired Mac with the same signing key. Other APKs stay manual.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    UpdateStatus(updates)
 }
 
 @Composable

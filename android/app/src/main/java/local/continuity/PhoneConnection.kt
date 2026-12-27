@@ -69,7 +69,7 @@ internal class PhoneConnection(private val context: Context) {
         val clipboardSetting: (ClipboardSetting) -> Unit,
         val clipboardReceived: (String) -> Unit,
         val clipboardResult: (String) -> Unit,
-        val fileReceived: (String, Uri) -> Unit,
+        val fileReceived: (String, Uri, String) -> Unit,
         val fileReceiveFailed: (String) -> Unit,
         val fileSent: (String) -> Unit,
         val sendProgress: (Progress) -> Unit,
@@ -539,7 +539,7 @@ internal class PhoneConnection(private val context: Context) {
                         if (!replies.offer(Wire.Message("file-result", text = if (saved) "saved" else "failed", fileId = current.id))) {
                             throw IOException("Too many file replies")
                         }
-                        if (saved) events.fileReceived(current.name, requireNotNull(current.uri))
+                        if (saved) events.fileReceived(current.name, requireNotNull(current.uri), requireNotNull(message.text))
                         else events.fileReceiveFailed("Could not verify or save the download.")
                     }
                     "file-result" -> {

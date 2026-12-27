@@ -23,6 +23,7 @@ private const val ChatHistoryLimit = 200
 
 internal class PhoneModel(private val app: Application) {
     private val prefs = app.getSharedPreferences("continuity-trust", Application.MODE_PRIVATE)
+    val updates = SelfUpdate(app)
     private val link = PhoneConnection(app)
     private val trustLock = Any()
     private var run: PhoneConnection.Run? = null
@@ -140,6 +141,7 @@ internal class PhoneModel(private val app: Application) {
     }
 
     fun forget() {
+        updates.configure(false)
         enableFiles(app, false)
         setDirectSmsEnabled(app, false)
         setAutoSendClipboardEnabled(false)
@@ -511,10 +513,11 @@ internal class PhoneModel(private val app: Application) {
                     sendNewClipboardIfFocused()
                 }
             } },
-            fileReceived = { name, uri -> update {
+            fileReceived = { name, uri, digest -> update {
                 receivedFile = name
                 receiveFileError = null
                 recordTransfer(name, sent = false, uri = uri)
+                updates.received(name, uri, digest, pin)
             } },
             fileReceiveFailed = { error -> update { receiveFileError = error } },
             fileSent = { value -> update {
