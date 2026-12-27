@@ -19,8 +19,13 @@ internal suspend fun openTransferFile(context: Context, transfer: TransferRecord
             val uri = transfer.uri ?: findLegacyDownload(resolver, transfer) ?: return@withContext null
             if (uri.scheme != ContentResolver.SCHEME_CONTENT) return@withContext null
             resolver.openFileDescriptor(uri, "r")?.use { } ?: return@withContext null
-            val type = resolver.getType(uri)?.takeUnless { it == "application/octet-stream" }
-                ?: IncomingFile.mimeType(transfer.name) ?: "application/octet-stream"
+            // Some document providers report transferred APKs as ZIP or generic binary data.
+            val type = if (transfer.name.endsWith(".apk", ignoreCase = true)) {
+                "application/vnd.android.package-archive"
+            } else {
+                resolver.getType(uri)?.takeUnless { it == "application/octet-stream" }
+                    ?: IncomingFile.mimeType(transfer.name) ?: "application/octet-stream"
+            }
             Intent(Intent.ACTION_VIEW).setDataAndType(uri, type)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: IOException) {
