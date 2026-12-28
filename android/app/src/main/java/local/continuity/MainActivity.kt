@@ -100,6 +100,10 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: PhoneModel
+    private var openTransfers by mutableStateOf(false)
+    private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        model.transfers.refresh()
+    }
     private val clipboardManager by lazy { getSystemService(android.content.ClipboardManager::class.java) }
     private val clipboardListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
         model.sendNewClipboardIfFocused()
@@ -108,12 +112,22 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         model = (application as ContinuityApplication).phone
-        if (savedInstanceState == null) handleShare(intent)
+        if (savedInstanceState == null) handleIntent(intent)
         setContent {
             GoogleSystemBars(model.darkTheme)
             MaterialTheme(colorScheme = googleColorScheme(model.darkTheme)) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    ContinuityScreen(model)
+                    LaunchedEffect(model.paired) {
+                        val prefs = getPreferences(MODE_PRIVATE)
+                        if (model.paired && !prefs.getBoolean("askedForTransferAlerts", false)) {
+                            prefs.edit().putBoolean("askedForTransferAlerts", true).apply()
+                            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                    }
+                    ContinuityScreen(model, openTransfers) { openTransfers = false }
                 }
             }
         }
@@ -140,14 +154,19 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         model.refreshNotificationAccess()
+        model.transfers.refresh()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleShare(intent)
+        handleIntent(intent)
     }
 
-    private fun handleShare(intent: Intent) {
+    private fun handleIntent(intent: Intent) {
+        if (intent.action == OPEN_TRANSFERS) {
+            openTransfers = true
+            return
+        }
         if (intent.action != Intent.ACTION_SEND) return
         val uri = runCatching {
             val clip = intent.clipData
@@ -159,10 +178,18 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun ContinuityScreen(model: PhoneModel) {
+private fun ContinuityScreen(model: PhoneModel, showTransfers: Boolean, consumed: () -> Unit) {
     var confirmForget by rememberSaveable { mutableStateOf(false) }
     var showAppearanceOptions by rememberSaveable { mutableStateOf(false) }
-    var page by rememberSaveable { mutableStateOf(HomePage.Home) }
+    var page by rememberSaveable { mutableStateOf(if (showTransfers) HomePage.Transfers else HomePage.Home) }
+    LaunchedEffect(showTransfers) {
+        if (showTransfers) {
+            page = HomePage.Transfers
+            showAppearanceOptions = false
+            confirmForget = false
+            consumed()
+        }
+    }
     val view = LocalView.current
     val context = LocalContext.current
     var dashboardToast by remember { mutableStateOf<Toast?>(null) }
@@ -629,6 +656,7 @@ private fun TransfersScreen(model: PhoneModel, chooseFile: () -> Unit, onBack: (
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             SendFilesButton(model.connected && model.filesAvailable && !model.sendingFile, chooseFile)
+            if (!model.transfers.enabled) TransferAlertSettings(model.transfers)
             TransferDetails(model)
             UpdateStatus(model.updates)
             LatestActivity(model)
@@ -971,6 +999,7 @@ private fun DeviceDetailsScreen(
             GoogleSectionLabel("Features & Permissions", Modifier.padding(top = 6.dp))
 
             SelfUpdateCard(model.updates)
+            TransferAlertSettings(model.transfers)
             NotificationMirrorCard(model)
             ContactsAccessCard()
             WirelessFilesAccessCard()
@@ -1373,6 +1402,25 @@ private fun ContactsAccessCard() = GoogleCard {
         ) {
             Text("Allow Contacts access", fontWeight = FontWeight.SemiBold)
         }
+    }
+}
+
+@Composable
+private fun TransferAlertSettings(alerts: TransferNotifications) = GoogleCard {
+    val context = LocalContext.current
+    Text("Transfer notifications", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    Text(
+        if (alerts.enabled) "Progress and completed transfers appear in your notification shade."
+        else "Allow notifications to see file progress and know when transfers finish.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 8.dp)
+    )
+    FilledTonalButton(onClick = {
+        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+    }) {
+        Text(if (alerts.enabled) "Manage notifications" else "Enable notifications")
     }
 }
 

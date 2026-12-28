@@ -23,6 +23,7 @@ private const val ChatHistoryLimit = 200
 
 internal class PhoneModel(private val app: Application) {
     private val prefs = app.getSharedPreferences("continuity-trust", Application.MODE_PRIVATE)
+    val transfers = TransferNotifications(app)
     val updates = SelfUpdate(app)
     private val link = PhoneConnection(app)
     private val trustLock = Any()
@@ -117,7 +118,8 @@ internal class PhoneModel(private val app: Application) {
     private var cancelling by mutableStateOf(false)
     private var outgoing: PhoneConnection.OutgoingFile? = null
     private var outgoingName: String? = null
-    val canCancelFile get() = sendingFile && cancelAvailable && !cancelling && sendProgress?.finishing != true
+    private var requestedSend = false
+    val canCancelFile get() = sendingFile && !requestedSend && cancelAvailable && !cancelling && sendProgress?.finishing != true
 
     init {
         prefs.getString(peerKey, null)?.let {
@@ -141,6 +143,7 @@ internal class PhoneModel(private val app: Application) {
     }
 
     fun forget() {
+        transfers.clear()
         updates.configure(false)
         enableFiles(app, false)
         setDirectSmsEnabled(app, false)
@@ -402,7 +405,7 @@ internal class PhoneModel(private val app: Application) {
         outgoing = file
         outgoingName = displayName(uri)
         sendingFile = true
-        sendProgress = PhoneConnection.Progress(0, null)
+        sendProgress = PhoneConnection.Progress(0, null, name = outgoingName)
         fileStatus = "Sending file…"
         return true
     }
@@ -420,6 +423,7 @@ internal class PhoneModel(private val app: Application) {
 
     private fun connect(pin: String, token: String? = null, route: Wire.Route? = null,
                         preferRoute: Boolean = false) {
+        transfers.interrupted()
         val current = synchronized(trustLock) { ++generation }
         run?.stop()
         connected = false
@@ -454,6 +458,8 @@ internal class PhoneModel(private val app: Application) {
                     updateNotificationLink()
                     fileLimit = null
                     cancelAvailable = false
+                    transfers.interrupted()
+                    requestedSend = false
                     receiveProgress = null
                     if (sendingFile) {
                         sendingFile = false
@@ -516,12 +522,25 @@ internal class PhoneModel(private val app: Application) {
             fileReceived = { name, uri, digest -> update {
                 receivedFile = name
                 receiveFileError = null
+                transfers.download.finish("Download complete", name, success = true)
                 recordTransfer(name, sent = false, uri = uri)
                 updates.received(name, uri, digest, pin)
             } },
-            fileReceiveFailed = { error -> update { receiveFileError = error } },
-            fileSent = { value -> update {
-                if (value == "File saved on Mac.") {
+            fileReceiveFailed = { error -> update {
+                receiveFileError = error
+                transfers.download.finish(if (error == "Transfer cancelled.") "Download cancelled" else "Download failed", error)
+            } },
+            fileSent = { value, requested -> update {
+                val saved = value == "File saved on Mac."
+                if (saved) transfers.upload.finish("Sent to Mac", success = true)
+                else transfers.upload.finish(if (value == "Transfer cancelled.") "Upload cancelled" else "Upload failed", value)
+                requestedSend = false
+                if (requested && outgoing != null) {
+                    sendProgress = PhoneConnection.Progress(0, null, name = outgoingName)
+                    fileStatus = "Sending file…"
+                    return@update
+                }
+                if (saved && !requested) {
                     val file = outgoing
                     val name = outgoingName
                     if (file != null && name != null) recordTransfer(name, sent = true, uri = file.uri)
@@ -533,14 +552,19 @@ internal class PhoneModel(private val app: Application) {
                 sendProgress = null
                 fileStatus = value
             } },
-            sendProgress = { progress -> update {
-                if (sendingFile) {
+            sendProgress = { progress, requested -> update {
+                if (sendingFile || requested) {
+                    requestedSend = requested
+                    sendingFile = true
+                    if (requested) fileStatus = "Sending file…"
+                    transfers.upload.progress(progress)
                     sendProgress = progress
                     if (progress.finishing && !cancelling) fileStatus = "Waiting for the Mac to save…"
                 }
             } },
             receiveProgress = { progress -> update {
                 receiveProgress = progress
+                if (progress != null) transfers.download.progress(progress)
                 if (progress?.bytes == 0L) receiveFileError = null
             } }
         )).also {

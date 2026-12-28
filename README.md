@@ -103,6 +103,12 @@ If a connection drops before the receiving app verifies the complete file, the p
 
 Both apps show byte progress. Keep Continuity open on Android for long transfers. Its screen stays awake while a file is moving. Use **Cancel transfer** on the sending device while it is still sending. Android also accepts one file from **Share → Continuity**, then asks you to confirm **Send to Mac**.
 
+### Android transfer notifications
+
+Open Continuity after updating and choose **Allow** when Android asks about notifications. If alerts are off, open **Transfers → Enable notifications**. The **File transfers** notification channel is separate from mirroring phone alerts to your Mac.
+
+While uploading or downloading, the phone shows the filename, transferred bytes, speed and a progress bar. Files of unknown size use an indeterminate bar. A completed, cancelled or interrupted transfer replaces its progress notification. Tap the notification to open **Transfers** directly, even when Continuity has been dismissed from Recents.
+
 ### Verify a large transfer
 
 Use a disposable 4 GiB file with at least 4 GiB free at each destination. Send it from the Mac, then send the saved Android copy back. Compare the returned file with the original on the Mac using `shasum -a 256`. Repeat with a fresh file name for cancellation and Wi-Fi interruption. Check that no download with that name appears, the devices reconnect after Wi-Fi returns, and a new small transfer succeeds.

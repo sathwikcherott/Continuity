@@ -53,7 +53,7 @@ internal class PhoneConnection(private val context: Context) {
             }
     }
 
-    class OutgoingFile(val uri: Uri, val previewID: String? = null, val storageID: String? = null) {
+    class OutgoingFile(val uri: Uri, val previewID: String? = null, val storageID: String? = null, val requested: Boolean = false) {
         private enum class Phase { SENDING, CANCELLED, FINISHING }
         private val phase = AtomicReference(Phase.SENDING)
         fun cancel() = phase.compareAndSet(Phase.SENDING, Phase.CANCELLED)
@@ -71,8 +71,8 @@ internal class PhoneConnection(private val context: Context) {
         val clipboardResult: (String) -> Unit,
         val fileReceived: (String, Uri, String) -> Unit,
         val fileReceiveFailed: (String) -> Unit,
-        val fileSent: (String) -> Unit,
-        val sendProgress: (Progress) -> Unit,
+        val fileSent: (String, Boolean) -> Unit,
+        val sendProgress: (Progress, Boolean) -> Unit,
         val receiveProgress: (Progress?) -> Unit
     )
 
@@ -398,7 +398,7 @@ internal class PhoneConnection(private val context: Context) {
                         val (id, payload) = requireNotNull(Wire.splitSmsFrame(message.text))
                         storage.request(id, payload) { file ->
                             !run.stopped && !socket.isClosed && pendingReceipt.get() == null &&
-                                requestedFiles.offer(OutgoingFile(Uri.fromFile(file), storageID = id))
+                                requestedFiles.offer(OutgoingFile(Uri.fromFile(file), storageID = id, requested = true))
                         }
                     }
                     "photos-request" -> {
@@ -408,7 +408,7 @@ internal class PhoneConnection(private val context: Context) {
                             if (fileLimit == null || run.stopped || socket.isClosed || previewID != null && !fileCancel) {
                                 false
                             } else {
-                                val file = OutgoingFile(uri, previewID)
+                                val file = OutgoingFile(uri, previewID, requested = true)
                                 if (previewID == null) requestedFiles.offer(file)
                                 else if (!currentVideoPreview.compareAndSet(null, file)) false
                                 else if (requestedFiles.offer(file)) true
@@ -525,6 +525,7 @@ internal class PhoneConnection(private val context: Context) {
                         current.close()
                         incoming = null
                         events.receiveProgress(null)
+                        events.fileReceiveFailed("Transfer cancelled.")
                         if (!replies.offer(Wire.Message("file-result", text = "cancelled", fileId = current.id))) {
                             throw IOException("Too many file replies")
                         }
@@ -548,12 +549,12 @@ internal class PhoneConnection(private val context: Context) {
                         if (receipt == null || receipt.id != id || receipt.cancelled != (message.text == "cancelled")) {
                             throw IOException("Unexpected file receipt")
                         }
-                        pendingReceipt.set(null)
-                        if (!receipt.silent) events.fileSent(when (message.text) {
+                        if (!receipt.preview) events.fileSent(when (message.text) {
                             "saved" -> "File saved on Mac."
                             "cancelled" -> "Transfer cancelled."
                             else -> "The Mac could not save the file."
-                        })
+                        }, receipt.requested)
+                        pendingReceipt.set(null)
                     }
                     else -> throw IOException("Unexpected message from Mac")
                 }
@@ -574,7 +575,7 @@ internal class PhoneConnection(private val context: Context) {
         }
     }
 
-    private data class PendingReceipt(val id: String, val expires: Long, val cancelled: Boolean, val silent: Boolean)
+    private data class PendingReceipt(val id: String, val expires: Long, val cancelled: Boolean, val preview: Boolean, val requested: Boolean)
 
     private fun sendFile(file: OutgoingFile, output: DataOutputStream, pendingReceipt: AtomicReference<PendingReceipt?>,
                          events: Events, limit: Long, binary: Boolean, flushControls: () -> Unit) {
@@ -583,10 +584,10 @@ internal class PhoneConnection(private val context: Context) {
         val previewID = file.previewID
         val storageID = file.storageID
         val source = storageID?.let { java.io.File(requireNotNull(uri.path)) }
-        val userTransfer = previewID == null && storageID == null
+        val reportProgress = previewID == null
         fun failed(reason: String) {
             if (storageID != null) Wire.write(output, Wire.Message("storage-result", text = "$storageID\n{\"status\":\"failed\"}"))
-            else if (previewID == null) events.fileSent(reason)
+            else if (previewID == null) events.fileSent(reason, file.requested)
             else Wire.write(output, Wire.Message("photos-result", text = "$previewID\n{\"status\":\"failed\"}"))
         }
         if (file.cancelled || (storageID != null && !filesEnabled(context)) ||
@@ -631,7 +632,8 @@ internal class PhoneConnection(private val context: Context) {
                 filePreview = true.takeIf { previewID != null }))
             var lastUpdate = SystemClock.elapsedRealtime()
             val rate = TransferRate(lastUpdate)
-            if (userTransfer) events.sendProgress(Progress(0, total, name = name, updatedAtMs = lastUpdate))
+            if (reportProgress) events.sendProgress(Progress(0, total, name = name, updatedAtMs = lastUpdate), file.requested)
+            var lastAccessCheck = lastUpdate
             while (!file.cancelled) {
                 val count = it.read(buffer)
                 if (count < 0) break
@@ -648,20 +650,20 @@ internal class PhoneConnection(private val context: Context) {
                     Wire.write(output, Wire.Message("file-chunk", text = encoded, fileId = id))
                 }
                 val now = SystemClock.elapsedRealtime()
-                if (storageID != null && now - lastUpdate >= 500) {
-                    lastUpdate = now
+                if (storageID != null && now - lastAccessCheck >= 500) {
+                    lastAccessCheck = now
                     if (!filesEnabled(context)) file.cancel()
                 }
-                if (userTransfer && now - lastUpdate >= 100) {
+                if (reportProgress && now - lastUpdate >= 100) {
                     lastUpdate = now
                     events.sendProgress(Progress(size, total, name = name,
-                        bytesPerSecond = rate.sample(size, now), updatedAtMs = now))
+                        bytesPerSecond = rate.sample(size, now), updatedAtMs = now), file.requested)
                 }
                 flushControls()
             }
             val finished = file.finish()
-            pendingReceipt.set(PendingReceipt(id, SystemClock.elapsedRealtime() + 45_000, !finished, !userTransfer))
-            if (userTransfer) events.sendProgress(Progress(size, total, finishing = true, name = name))
+            pendingReceipt.set(PendingReceipt(id, SystemClock.elapsedRealtime() + 45_000, !finished, !reportProgress, file.requested))
+            if (reportProgress) events.sendProgress(Progress(size, total, finishing = true, name = name), file.requested)
             if (finished) {
                 Wire.write(output, Wire.Message("file-end", text = Wire.hex(hash.digest()), fileId = id))
             } else {
