@@ -24,6 +24,8 @@
     </queries>
     <application
         android:name=".ContinuityApplication"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:label="Continuity"
         android:theme="@style/ContinuityTheme"
